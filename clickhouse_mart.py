@@ -214,7 +214,7 @@ class ClickHouseMartPublisher:
                         f"""INSERT INTO {self.database}.{stage}
                             SELECT * FROM {self.database}.{self.pairs_table}
                             WHERE toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}
-                              AND ifNull(request_id, 0) NOT IN ({ids_sql})"""
+                              AND (request_id IS NULL OR request_id NOT IN ({ids_sql}))"""
                     )
                     placeholders = ", ".join(["?"] * len(request_ids))
                     cursor = mart_connection.execute(
