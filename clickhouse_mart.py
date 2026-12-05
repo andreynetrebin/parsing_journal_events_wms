@@ -318,7 +318,7 @@ class ClickHouseMartPublisher:
             finally:
                 self.client.command(f"DROP TABLE IF EXISTS {self.database}.{stage}")
 
-    def publish(self, mart_connection, raw_connection) -> dict[str, Any]:
+    def publish(self, mart_connection, raw_connection, force_snapshot: bool = False) -> dict[str, Any]:
         """Initial full snapshot, then idempotent partition-level incremental sync."""
         self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database} ENGINE = Atomic")
         db_info = self.client.query(
@@ -330,13 +330,17 @@ class ClickHouseMartPublisher:
 
         self._ensure_sync_state()
         checkpoint = self._get_sync_checkpoint()
-        if checkpoint is None:
+        if checkpoint is None or force_snapshot:
             counts = self.publish_snapshot(mart_connection)
             max_change_id = raw_connection.execute(
                 "SELECT COALESCE(MAX(change_id), 0) FROM ingest_changes"
             ).fetchone()[0]
             self._save_sync_checkpoint(int(max_change_id))
-            return {"mode": "snapshot", **counts, "last_change_id": int(max_change_id)}
+            return {
+                "mode": "snapshot", **counts,
+                "last_change_id": int(max_change_id),
+                "reason": "forced full rebuild" if force_snapshot else "initial publication",
+            }
 
         max_change_id, request_ids, error_files = self._changed_outbox(raw_connection, checkpoint)
         if max_change_id <= checkpoint:
