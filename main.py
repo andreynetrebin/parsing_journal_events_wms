@@ -118,10 +118,29 @@ def rebuild_mart(db_paths: dict, force_full: bool = False) -> bool:
 
     if need_full:
         log.info(f"📋 Режим: ПОЛНЫЙ пересчёт ({reason})")
-        return _do_full_rebuild(db_paths)
+        rebuilt = _do_full_rebuild(db_paths)
     else:
         log.info(f"📋 Режим: ИНКРЕМЕНТАЛЬНЫЙ пересчёт ({reason})")
-        return _do_incremental_rebuild(db_paths)
+        rebuilt = _do_incremental_rebuild(db_paths)
+
+    # Publish even when the DuckDB rebuild was skipped: this retries a previous
+    # failed ClickHouse upload without relying on rebuild_log as a watermark.
+    if os.getenv("TSD_CLICKHOUSE_ENABLED", "0").lower() in {"1", "true", "yes"}:
+        from clickhouse_mart import ClickHouseMartPublisher
+
+        log.info("📤 Публикация витрин DuckDB в ClickHouse...")
+        with MartDB(mart_path, read_only=True) as mart_db:
+            publisher = ClickHouseMartPublisher()
+            try:
+                counts = publisher.publish_snapshot(mart_db.con)
+            finally:
+                publisher.close()
+        log.info(
+            "✅ ClickHouse snapshot опубликован: пар=%s, ошибок=%s",
+            counts["pairs"], counts["errors"],
+        )
+
+    return rebuilt
 
 
 def _do_full_rebuild(db_paths: dict) -> bool:
