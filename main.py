@@ -190,6 +190,10 @@ def _do_incremental_rebuild(db_paths: dict) -> bool:
     log.info(f"   в  : {db_paths['mart']}")
 
     try:
+        # Ensure the raw outbox exists when upgrading an existing installation.
+        with JournalDB(db_paths["raw"], read_only=False):
+            pass
+
         with MartDB(db_paths["mart"], read_only=False) as mart_db:
             result = mart_db.incremental_rebuild_from_raw(db_paths["raw"], duration_sec=0)
             elapsed = time.time() - start_time
@@ -199,7 +203,7 @@ def _do_incremental_rebuild(db_paths: dict) -> bool:
                 return False
 
             log.info(f"✅ Инкрементальный пересчёт завершен:")
-            log.info(f"   новых пар обработано : {result.get('new_pairs', 0):,}")
+            log.info(f"   изменённых request_id: {result.get('new_pairs', 0):,}")
             log.info(f"   всего пар в витрине  : {result['pairs']:,}")
             log.info(f"   ошибок в витрине     : {result['errors']:,}")
             log.info(f"   время                : {elapsed:.1f} сек")
