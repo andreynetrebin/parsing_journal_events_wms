@@ -82,8 +82,19 @@ RAW_DDL = [
     )
     """,
     """
-    CREATE INDEX IF NOT EXISTS idx_events_ingested_at 
+    CREATE INDEX IF NOT EXISTS idx_events_ingested_at
     ON tsd_events(ingested_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ingest_changes (
+        change_id BIGINT PRIMARY KEY,
+        file_name VARCHAR NOT NULL,
+        old_request_ids JSON,
+        new_request_ids JSON,
+        old_has_errors BOOLEAN DEFAULT FALSE,
+        new_has_errors BOOLEAN DEFAULT FALSE,
+        changed_at TIMESTAMP DEFAULT current_timestamp
+    )
     """,
 ]
 
