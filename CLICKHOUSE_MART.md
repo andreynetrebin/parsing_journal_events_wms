@@ -18,11 +18,17 @@ available. A subsequent rebuild attempt retries publication even when the
 DuckDB incremental rebuild reports that there is no new data. This avoids
 using `rebuild_log.rebuild_ts` as a fragile synchronization watermark.
 
-This is a bootstrap/reliability stage, not the final hourly incremental
-strategy. A durable change log/outbox is still required before switching to
-incremental publication. In particular, changed/deleted request IDs and
-changed error source files must be captured before the DuckDB mart rebuild
-removes their previous rows.
+The raw DuckDB database now records each imported/replaced source file in
+`ingest_changes`. Each outbox row stores the previous and current request-ID
+sets plus whether the file contained error events before and after import.
+This captures IDs removed by a re-import and error files that become empty.
+The DuckDB mart keeps its own `mart_sync_state.last_change_id` checkpoint.
+Incremental mart rebuilds process outbox rows in a transaction and advance
+that checkpoint in the same transaction as the mart changes.
+
+The ClickHouse publisher still uses full snapshots at this stage. Incremental
+ClickHouse publication will use the same outbox and a separate ClickHouse
+checkpoint; it is deliberately not coupled to the DuckDB mart checkpoint.
 
 ## Configuration
 
@@ -70,8 +76,9 @@ publication without waiting for new XML data, run the same command again.
 ## Current limitations / next implementation steps
 
 - API reads still use DuckDB; no production traffic is switched to ClickHouse.
-- Publication currently reloads the full marts. This is safe for initial
-  validation but should be replaced by an outbox/change-log for hourly runs.
+- ClickHouse publication currently reloads the full marts. The durable raw
+  outbox is now available; the next step is a separate ClickHouse checkpoint
+  and incremental upsert/delete strategy.
 - The API SQL uses DuckDB-specific constructs. Porting must preserve response
   shapes, filters, date handling, JSON body search, and streaming exports.
 - Retention semantics need an explicit decision: current full DuckDB rebuilds
