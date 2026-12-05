@@ -289,23 +289,75 @@ class JournalDB:
 
     def cleanup_old_events(self, days: int = 14) -> int:
         """
-        Удаляет события и записи импорта старше указанного количества дней.
-        Возвращает количество удаленных событий.
+        Delete old raw events and record their previous/current file footprints
+        in the outbox so incremental mart and ClickHouse syncs can remove them.
         """
-        # Считаем количество до удаления для лога
+        cutoff = self.con.execute(
+            "SELECT CURRENT_TIMESTAMP - (? * INTERVAL '1 day')", [days]
+        ).fetchone()[0]
         count_before = self.con.execute("SELECT count(*) FROM tsd_events").fetchone()[0]
 
-        # Удаляем старые события
-        self.con.execute(f"""
-            DELETE FROM tsd_events
-            WHERE event_ts < CURRENT_TIMESTAMP - INTERVAL '{days} days'
-        """)
+        self.con.execute("BEGIN TRANSACTION")
+        try:
+            affected_files = [
+                row[0] for row in self.con.execute(
+                    "SELECT DISTINCT source_file FROM tsd_events WHERE event_ts < ?",
+                    [cutoff],
+                ).fetchall()
+            ]
 
-        # (Опционально) Чистим таблицу метаданных импорта от старых записей
-        self.con.execute(f"""
-            DELETE FROM ingest_files
-            WHERE imported_at < CURRENT_TIMESTAMP - INTERVAL '{days} days'
-        """)
+            for file_name in affected_files:
+                old_request_ids = [
+                    row[0] for row in self.con.execute(
+                        """SELECT DISTINCT request_id FROM tsd_events
+                           WHERE source_file = ? AND event_ts < ?
+                             AND request_id IS NOT NULL""",
+                        [file_name, cutoff],
+                    ).fetchall()
+                ]
+                old_has_errors = self.con.execute(
+                    """SELECT count(*) > 0 FROM tsd_events
+                       WHERE source_file = ? AND event_ts < ? AND direction = 'error'""",
+                    [file_name, cutoff],
+                ).fetchone()[0]
+
+                self.con.execute(
+                    "DELETE FROM tsd_events WHERE source_file = ? AND event_ts < ?",
+                    [file_name, cutoff],
+                )
+
+                new_request_ids = [
+                    row[0] for row in self.con.execute(
+                        """SELECT DISTINCT request_id FROM tsd_events
+                           WHERE source_file = ? AND request_id IS NOT NULL""",
+                        [file_name],
+                    ).fetchall()
+                ]
+                new_has_errors = self.con.execute(
+                    "SELECT count(*) > 0 FROM tsd_events WHERE source_file = ? AND direction = 'error'",
+                    [file_name],
+                ).fetchone()[0]
+
+                change_id = self.con.execute(
+                    "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
+                ).fetchone()[0]
+                self.con.execute(
+                    """INSERT INTO ingest_changes
+                       (change_id, file_name, old_request_ids, new_request_ids,
+                        old_has_errors, new_has_errors)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    [change_id, file_name, json.dumps(old_request_ids),
+                     json.dumps(new_request_ids), old_has_errors, new_has_errors],
+                )
+
+            self.con.execute(
+                "DELETE FROM ingest_files WHERE imported_at < ?",
+                [cutoff],
+            )
+            self.con.execute("COMMIT")
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
 
         count_after = self.con.execute("SELECT count(*) FROM tsd_events").fetchone()[0]
         return count_before - count_after
