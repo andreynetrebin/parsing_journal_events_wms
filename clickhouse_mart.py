@@ -88,7 +88,7 @@ class ClickHouseMartPublisher:
             )
             ENGINE = MergeTree
             PARTITION BY toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 3)))
-            ORDER BY (request_ts, method, device, action, request_id)
+            ORDER BY (ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 3)), ifNull(method, ''), ifNull(device, ''), ifNull(action, ''), ifNull(request_id, 0))
         """)
         self.client.command(f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{errors} (
@@ -104,7 +104,7 @@ class ClickHouseMartPublisher:
             )
             ENGINE = MergeTree
             PARTITION BY toYYYYMM(ifNull(event_ts, toDateTime64('1970-01-01 00:00:00', 3)))
-            ORDER BY (event_ts, device, method, source_file)
+            ORDER BY (ifNull(event_ts, toDateTime64('1970-01-01 00:00:00', 3)), ifNull(device, ''), ifNull(method, ''), ifNull(source_file, ''))
         """)
 
     @staticmethod
