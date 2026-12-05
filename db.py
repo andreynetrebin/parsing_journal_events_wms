@@ -305,6 +305,9 @@ class JournalDB:
                     [cutoff],
                 ).fetchall()
             ]
+            next_change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
+            ).fetchone()[0]
 
             for file_name in affected_files:
                 old_request_ids = [
@@ -338,17 +341,15 @@ class JournalDB:
                     [file_name],
                 ).fetchone()[0]
 
-                change_id = self.con.execute(
-                    "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
-                ).fetchone()[0]
                 self.con.execute(
                     """INSERT INTO ingest_changes
                        (change_id, file_name, old_request_ids, new_request_ids,
                         old_has_errors, new_has_errors)
                        VALUES (?, ?, ?, ?, ?, ?)""",
-                    [change_id, file_name, json.dumps(old_request_ids),
+                    [next_change_id, file_name, json.dumps(old_request_ids),
                      json.dumps(new_request_ids), old_has_errors, new_has_errors],
                 )
+                next_change_id += 1
 
             self.con.execute(
                 "DELETE FROM ingest_files WHERE imported_at < ?",
