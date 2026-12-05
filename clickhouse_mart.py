@@ -56,7 +56,7 @@ class ClickHouseMartPublisher:
             port=int(os.getenv("TSD_CLICKHOUSE_PORT", "8123")),
             username=os.getenv("TSD_CLICKHOUSE_USER", "default"),
             password=os.getenv("TSD_CLICKHOUSE_PASSWORD", ""),
-            database=self.database,
+            database=os.getenv("TSD_CLICKHOUSE_CLIENT_DATABASE", "default"),
             secure=os.getenv("TSD_CLICKHOUSE_SECURE", "0").lower() in {"1", "true", "yes"},
             connect_timeout=int(os.getenv("TSD_CLICKHOUSE_CONNECT_TIMEOUT", "10")),
             send_receive_timeout=int(os.getenv("TSD_CLICKHOUSE_SEND_RECEIVE_TIMEOUT", "300")),
@@ -114,18 +114,18 @@ class ClickHouseMartPublisher:
         values[15] = _json_text(values[15])
         return tuple(values)
 
-    def _fill_table(self, duckdb_connection, table: str, columns: tuple[str, ...]) -> int:
+    def _fill_table(self, duckdb_connection, source_table: str, target_table: str, columns: tuple[str, ...]) -> int:
         column_sql = ", ".join(columns)
-        cursor = duckdb_connection.execute(f"SELECT {column_sql} FROM {table}")
+        cursor = duckdb_connection.execute(f"SELECT {column_sql} FROM {source_table}")
         total = 0
         while True:
             batch = cursor.fetchmany(self.batch_size)
             if not batch:
                 break
-            if table == "tsd_pairs_mart":
+            if source_table == "tsd_pairs_mart":
                 batch = [self._normalize_pair(row) for row in batch]
             self.client.insert(
-                f"{self.database}.{table}",
+                f"{self.database}.{target_table}",
                 batch,
                 column_names=list(columns),
             )
@@ -148,8 +148,8 @@ class ClickHouseMartPublisher:
         self._create_tables(pairs_stage, errors_stage)
 
         try:
-            pairs_count = self._fill_table(duckdb_connection, "tsd_pairs_mart", PAIR_COLUMNS)
-            errors_count = self._fill_table(duckdb_connection, "tsd_errors", ERROR_COLUMNS)
+            pairs_count = self._fill_table(duckdb_connection, "tsd_pairs_mart", pairs_stage, PAIR_COLUMNS)
+            errors_count = self._fill_table(duckdb_connection, "tsd_errors", errors_stage, ERROR_COLUMNS)
 
             # RENAME TABLE is one metadata operation: readers see either the
             # old pair of tables or the new pair, never a half-published set.
