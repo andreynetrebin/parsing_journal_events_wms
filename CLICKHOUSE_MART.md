@@ -83,8 +83,18 @@ run the existing rebuild command:
 python main.py rebuild-mart
 ```
 
-The command publishes both tables after the DuckDB rebuild. To retry a failed
-publication without waiting for new XML data, run the same command again.
+The command publishes both tables after the DuckDB rebuild. The first run
+creates a full snapshot; later runs process only changed request IDs and error
+files by rebuilding their affected monthly ClickHouse partitions. To retry a
+failed publication without waiting for new XML data, run the same command
+again. The ClickHouse checkpoint is advanced only after all affected
+partitions have been replaced successfully.
+
+Run the unit tests from the repository root:
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## Current limitations / next implementation steps
 
@@ -92,6 +102,9 @@ publication without waiting for new XML data, run the same command again.
 - Incremental ClickHouse publication rebuilds whole affected monthly
   partitions, not individual rows. This avoids relying on an unstable
   row-level identity for the request/response pairing.
+- A batch touching several partitions is applied partition by partition, not
+  as one cross-table transaction. The API remains on DuckDB until this behavior
+  is validated and a read-consistency strategy is selected.
 - The API SQL uses DuckDB-specific constructs. Porting must preserve response
   shapes, filters, date handling, JSON body search, and streaming exports.
 - Retention semantics need an explicit decision: current full DuckDB rebuilds
