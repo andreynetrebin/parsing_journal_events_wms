@@ -49,6 +49,10 @@ class ClickHouseMartPublisher:
         self.database = _ident(os.getenv("TSD_CLICKHOUSE_DATABASE", "wms"))
         self.pairs_table = _ident(os.getenv("TSD_CLICKHOUSE_PAIRS_TABLE", "wms_pairs"))
         self.errors_table = _ident(os.getenv("TSD_CLICKHOUSE_ERRORS_TABLE", "wms_errors"))
+        if self.pairs_table == self.errors_table or "wms_sync_state" in {
+            self.pairs_table, self.errors_table
+        }:
+            raise ValueError("ClickHouse mart table names must be distinct and cannot use wms_sync_state")
         self.batch_size = max(100, int(os.getenv("TSD_CLICKHOUSE_BATCH_SIZE", "5000")))
         self.client = clickhouse_connect.get_client(
             host=os.getenv("TSD_CLICKHOUSE_HOST", "localhost"),
