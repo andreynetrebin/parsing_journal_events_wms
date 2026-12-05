@@ -7,19 +7,19 @@ DuckDB remains the source of truth and continues to ingest XML, build
 analytical marts. The API is intentionally left on DuckDB in this first
 implementation step.
 
-The publisher currently uses a **full shadow snapshot**:
+The publisher uses a **full shadow snapshot for initial load and full rebuilds**:
 1. Read both DuckDB marts in bounded batches.
 2. Fill new ClickHouse shadow tables.
 3. Atomically rename the pair of live tables to the completed snapshot.
 4. Drop the previous snapshot.
 
 If upload fails before the rename, the previous ClickHouse snapshot remains
-available. A subsequent rebuild attempt retries publication even when the
-DuckDB incremental rebuild reports that there is no new data. This avoids
+available. A subsequent rebuild attempt retries any unpublished outbox changes even when
+the DuckDB incremental rebuild reports that there is no new data. This avoids
 using `rebuild_log.rebuild_ts` as a fragile synchronization watermark.
 
-The raw DuckDB database now records each imported/replaced source file in
-`ingest_changes`. Each outbox row stores the previous and current request-ID
+The raw DuckDB database records imported/replaced source files and retention
+deletions in `ingest_changes`. Each outbox row stores the previous and current request-ID
 sets plus whether the file contained error events before and after import.
 This captures IDs removed by a re-import and error files that become empty.
 The DuckDB mart keeps its own `mart_sync_state.last_change_id` checkpoint.
@@ -27,9 +27,10 @@ Incremental mart rebuilds process outbox rows in a transaction and advance
 that checkpoint in the same transaction as the mart changes.
 
 ClickHouse has a separate `wms_sync_state` checkpoint. The first publication
-loads a complete shadow snapshot and records the current outbox position.
+loads a complete shadow snapshot and records the completed DuckDB outbox position.
 Subsequent publications:
-1. Read outbox changes after the ClickHouse checkpoint.
+1. Read outbox changes after the ClickHouse checkpoint, bounded by the
+   change ID already applied to the DuckDB mart.
 2. Collect affected request IDs and error source files.
 3. Rebuild only affected monthly ClickHouse partitions in temporary tables:
    retain unaffected rows, then add the current DuckDB rows for changed IDs or
@@ -41,7 +42,9 @@ Subsequent publications:
 If a run fails partway through, the checkpoint is not advanced. Retrying is
 idempotent: already replaced partitions are rebuilt from current DuckDB data
 again. The checkpoint is independent from `mart_sync_state`, so a successful
-DuckDB rebuild cannot cause ClickHouse changes to be skipped.
+DuckDB rebuild cannot cause ClickHouse changes to be skipped. Only one
+publisher/rebuild process should run at a time; overlapping publishers are
+not serialized by this implementation.
 
 ## Configuration
 
