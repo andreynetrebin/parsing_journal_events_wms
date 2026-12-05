@@ -133,7 +133,7 @@ def rebuild_mart(db_paths: dict, force_full: bool = False) -> bool:
                 MartDB(mart_path, read_only=True) as mart_db:
             publisher = ClickHouseMartPublisher()
             try:
-                counts = publisher.publish(mart_db.con, raw_db.con)
+                counts = publisher.publish(mart_db.con, raw_db.con, force_snapshot=need_full)
             finally:
                 publisher.close()
         if counts.get("mode") == "snapshot":
