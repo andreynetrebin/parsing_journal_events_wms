@@ -135,24 +135,28 @@ class ClickHouseMartPublisher:
         self.client.command(f"""
             CREATE TABLE IF NOT EXISTS {self.database}.wms_sync_state (
                 id UInt8,
+                sync_seq UInt64,
                 last_change_id UInt64,
                 synced_at DateTime64(6)
             )
             ENGINE = MergeTree
-            ORDER BY (id, last_change_id)
+            ORDER BY (id, sync_seq)
         """)
 
     def _get_sync_checkpoint(self) -> int | None:
         row = self.client.query(
-            f"SELECT max(last_change_id), count() FROM {self.database}.wms_sync_state WHERE id = 1"
+            f"SELECT argMax(last_change_id, sync_seq), count() FROM {self.database}.wms_sync_state WHERE id = 1"
         ).result_rows[0]
         return int(row[0]) if row[1] else None
 
     def _save_sync_checkpoint(self, change_id: int) -> None:
+        sync_seq = self.client.query(
+            f"SELECT coalesce(max(sync_seq), 0) + 1 FROM {self.database}.wms_sync_state WHERE id = 1"
+        ).result_rows[0][0]
         self.client.insert(
             f"{self.database}.wms_sync_state",
-            [(1, change_id, datetime.now())],
-            column_names=["id", "last_change_id", "synced_at"],
+            [(1, int(sync_seq), change_id, datetime.now())],
+            column_names=["id", "sync_seq", "last_change_id", "synced_at"],
         )
 
     @staticmethod
