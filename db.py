@@ -264,6 +264,10 @@ class JournalDB:
                 for stmt in RAW_DDL:
                     self.con.execute(stmt)
 
+            # Lightweight schema migration for existing raw databases.
+            # RAW_DDL[-1] is the ingest_changes outbox table.
+            self.con.execute(RAW_DDL[-1])
+
 
 
     def cleanup_old_events(self, days: int = 14) -> int:
