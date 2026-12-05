@@ -146,6 +146,20 @@ class ClickHouseMartPublisher:
             ENGINE = MergeTree
             ORDER BY (id, sync_seq)
         """)
+        has_sync_seq = self.client.query(
+            """SELECT count() FROM system.columns
+               WHERE database = {database:String}
+                 AND table = 'wms_sync_state'
+                 AND name = 'sync_seq'""",
+            parameters={"database": self.database},
+        ).result_rows[0][0]
+        if not has_sync_seq:
+            # Upgrade a checkpoint table created by the first snapshot-only
+            # iteration. Its old checkpoints were monotonically increasing.
+            self.client.command(
+                f"ALTER TABLE {self.database}.wms_sync_state "
+                "ADD COLUMN sync_seq UInt64 DEFAULT last_change_id"
+            )
 
     def _get_sync_checkpoint(self) -> int | None:
         row = self.client.query(
