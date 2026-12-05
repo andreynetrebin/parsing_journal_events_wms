@@ -77,6 +77,42 @@ class MartOutboxTests(unittest.TestCase):
                 1,
             )
 
+    def test_raw_retention_cleanup_is_recorded_for_incremental_rebuild(self):
+        with JournalDB(self.raw_path, read_only=False) as raw:
+            raw.con.execute("""
+                INSERT INTO tsd_events
+                    (source_file, source_row, event_ts, direction, request_id,
+                     device, method, comment_raw)
+                VALUES
+                    ('expired.xml', 1, CURRENT_TIMESTAMP - INTERVAL '30 days',
+                     'request', 777, 'D7', 'OldMethod', NULL),
+                    ('expired.xml', 2, CURRENT_TIMESTAMP - INTERVAL '30 days',
+                     'error', NULL, 'D7', 'OldError', 'expired error')
+            """)
+            raw.cleanup_old_events(days=14)
+
+        with MartDB(self.mart_path, read_only=False) as mart:
+            mart.con.execute("""
+                INSERT INTO tsd_pairs_mart
+                    (request_id, method, device, request_ts, pair_status)
+                VALUES (777, 'OldMethod', 'D7', CURRENT_TIMESTAMP, 'no_response')
+            """)
+            mart.con.execute("""
+                INSERT INTO tsd_errors
+                    (event_ts, method, device, comment_raw, source_file)
+                VALUES (CURRENT_TIMESTAMP, 'OldError', 'D7', 'expired error', 'expired.xml')
+            """)
+            result = mart.incremental_rebuild_from_raw(self.raw_path)
+            self.assertGreaterEqual(result["new_pairs"], 1)
+            self.assertEqual(
+                mart.con.execute("SELECT count(*) FROM tsd_pairs_mart WHERE request_id = 777").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                mart.con.execute("SELECT count(*) FROM tsd_errors WHERE source_file = 'expired.xml'").fetchone()[0],
+                0,
+            )
+
     def test_second_run_is_idempotently_skipped(self):
         with MartDB(self.mart_path, read_only=False) as mart:
             first = mart.incremental_rebuild_from_raw(self.raw_path)
