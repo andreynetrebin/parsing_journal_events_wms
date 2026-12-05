@@ -26,9 +26,22 @@ The DuckDB mart keeps its own `mart_sync_state.last_change_id` checkpoint.
 Incremental mart rebuilds process outbox rows in a transaction and advance
 that checkpoint in the same transaction as the mart changes.
 
-The ClickHouse publisher still uses full snapshots at this stage. Incremental
-ClickHouse publication will use the same outbox and a separate ClickHouse
-checkpoint; it is deliberately not coupled to the DuckDB mart checkpoint.
+ClickHouse has a separate `wms_sync_state` checkpoint. The first publication
+loads a complete shadow snapshot and records the current outbox position.
+Subsequent publications:
+1. Read outbox changes after the ClickHouse checkpoint.
+2. Collect affected request IDs and error source files.
+3. Rebuild only affected monthly ClickHouse partitions in temporary tables:
+   retain unaffected rows, then add the current DuckDB rows for changed IDs or
+   files.
+4. Replace or drop the affected partitions.
+5. Advance the ClickHouse checkpoint only after all partition operations
+   succeed.
+
+If a run fails partway through, the checkpoint is not advanced. Retrying is
+idempotent: already replaced partitions are rebuilt from current DuckDB data
+again. The checkpoint is independent from `mart_sync_state`, so a successful
+DuckDB rebuild cannot cause ClickHouse changes to be skipped.
 
 ## Configuration
 
@@ -76,9 +89,9 @@ publication without waiting for new XML data, run the same command again.
 ## Current limitations / next implementation steps
 
 - API reads still use DuckDB; no production traffic is switched to ClickHouse.
-- ClickHouse publication currently reloads the full marts. The durable raw
-  outbox is now available; the next step is a separate ClickHouse checkpoint
-  and incremental upsert/delete strategy.
+- Incremental ClickHouse publication rebuilds whole affected monthly
+  partitions, not individual rows. This avoids relying on an unstable
+  row-level identity for the request/response pairing.
 - The API SQL uses DuckDB-specific constructs. Porting must preserve response
   shapes, filters, date handling, JSON body search, and streaming exports.
 - Retention semantics need an explicit decision: current full DuckDB rebuilds
