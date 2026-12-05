@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -335,15 +336,34 @@ class JournalDB:
 
         self.con.execute("BEGIN TRANSACTION")
         try:
+            # Capture the previous file footprint before replacing it. This is
+            # essential when a re-import removes an ID or removes all errors.
+            old_request_ids = [
+                row[0] for row in self.con.execute(
+                    "SELECT DISTINCT request_id FROM tsd_events "
+                    "WHERE source_file = ? AND request_id IS NOT NULL", [name]
+                ).fetchall()
+            ]
+            old_has_errors = self.con.execute(
+                "SELECT count(*) > 0 FROM tsd_events WHERE source_file = ? AND direction = 'error'",
+                [name],
+            ).fetchone()[0]
+
             self.con.execute("DELETE FROM tsd_events WHERE source_file = ?", [name])
             self.con.execute("DELETE FROM ingest_files WHERE file_name = ?", [name])
 
             batch: list[tuple] = []
             batch_bytes = 0
             total = 0
+            new_request_ids: set[int] = set()
+            new_has_errors = False
 
             for record in iter_tsd_events(path):
                 row = tuple(record[c] for c in EVENT_COLUMNS)
+                if record.get("request_id") is not None:
+                    new_request_ids.add(int(record["request_id"]))
+                if record.get("direction") == "error":
+                    new_has_errors = True
                 batch.append(row)
                 batch_bytes += sum(len(str(v)) for v in row if v)
 
@@ -358,6 +378,18 @@ class JournalDB:
                    (file_name, sha256, size_bytes, event_count, status)
                    VALUES (?, ?, ?, ?, 'ok')""",
                 [name, sha256, size, total],
+            )
+
+            change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
+            ).fetchone()[0]
+            self.con.execute(
+                """INSERT INTO ingest_changes
+                   (change_id, file_name, old_request_ids, new_request_ids,
+                    old_has_errors, new_has_errors)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [change_id, name, json.dumps(old_request_ids),
+                 json.dumps(sorted(new_request_ids)), old_has_errors, new_has_errors],
             )
             self.con.execute("COMMIT")
         except Exception:
