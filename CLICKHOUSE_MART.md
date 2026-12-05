@@ -99,14 +99,13 @@ fresh snapshot later, use:
 python scripts/publish_clickhouse_mart.py --force-snapshot
 ```
 
-The publisher writes the configured pairs and errors tables. The first run
-creates a full snapshot. Normal incremental rebuilds process only changed
-request IDs and error files by rebuilding their affected monthly ClickHouse
-partitions. A forced or scheduled full DuckDB rebuild triggers a fresh full
-ClickHouse snapshot to keep the two marts aligned. To retry a
-failed publication without waiting for new XML data, run the same command
-again. The ClickHouse checkpoint is advanced only after all affected
-partitions have been replaced successfully.
+The publisher writes the configured pairs and errors tables. Subsequent runs
+process only changes already applied to the DuckDB mart, rebuilding affected
+monthly ClickHouse partitions. A forced or scheduled full DuckDB rebuild
+triggers a fresh full ClickHouse snapshot when automatic publishing is enabled.
+To retry a failed publication without waiting for new XML data, run the
+standalone publisher again. The ClickHouse checkpoint is advanced only after
+all affected partitions have been replaced successfully.
 
 Run the unit tests from the repository root:
 
