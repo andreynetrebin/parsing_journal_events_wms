@@ -12,6 +12,10 @@ from datetime import datetime
 from typing import Any
 
 import clickhouse_connect
+from dotenv import load_dotenv
+
+# Also load .env when the publisher is imported independently.
+load_dotenv()
 
 
 PAIR_COLUMNS = (
@@ -46,20 +50,19 @@ class ClickHouseMartPublisher:
     """Publishes initial snapshots and idempotent partition-level updates."""
 
     def __init__(self) -> None:
-        self.database = _ident(os.getenv("TSD_CLICKHOUSE_DATABASE", "wms"))
-        self.pairs_table = _ident(os.getenv("TSD_CLICKHOUSE_PAIRS_TABLE", "wms_pairs"))
-        self.errors_table = _ident(os.getenv("TSD_CLICKHOUSE_ERRORS_TABLE", "wms_errors"))
-        if self.pairs_table == self.errors_table or "wms_sync_state" in {
-            self.pairs_table, self.errors_table
-        }:
-            raise ValueError("ClickHouse mart table names must be distinct and cannot use wms_sync_state")
+        self.database = _ident(os.getenv("TSD_CLICKHOUSE_DATABASE", "log_1c"))
+        self.pairs_table = _ident(os.getenv("TSD_CLICKHOUSE_PAIRS_TABLE", "jr_events_wms_pairs"))
+        self.errors_table = _ident(os.getenv("TSD_CLICKHOUSE_ERRORS_TABLE", "jr_events_wms_errors"))
+        self.sync_state_table = _ident(os.getenv("TSD_CLICKHOUSE_SYNC_STATE_TABLE", "jr_events_wms_sync_state"))
+        if len({self.pairs_table, self.errors_table, self.sync_state_table}) != 3:
+            raise ValueError("ClickHouse mart table names must be distinct")
         self.batch_size = max(100, int(os.getenv("TSD_CLICKHOUSE_BATCH_SIZE", "5000")))
         self.client = clickhouse_connect.get_client(
             host=os.getenv("TSD_CLICKHOUSE_HOST", "localhost"),
             port=int(os.getenv("TSD_CLICKHOUSE_PORT", "8123")),
             username=os.getenv("TSD_CLICKHOUSE_USER", "default"),
             password=os.getenv("TSD_CLICKHOUSE_PASSWORD", ""),
-            database=os.getenv("TSD_CLICKHOUSE_CLIENT_DATABASE", "default"),
+            database=os.getenv("TSD_CLICKHOUSE_CLIENT_DATABASE", self.database),
             secure=os.getenv("TSD_CLICKHOUSE_SECURE", "0").lower() in {"1", "true", "yes"},
             connect_timeout=int(os.getenv("TSD_CLICKHOUSE_CONNECT_TIMEOUT", "10")),
             send_receive_timeout=int(os.getenv("TSD_CLICKHOUSE_SEND_RECEIVE_TIMEOUT", "300")),
@@ -137,7 +140,7 @@ class ClickHouseMartPublisher:
 
     def _ensure_sync_state(self) -> None:
         self.client.command(f"""
-            CREATE TABLE IF NOT EXISTS {self.database}.wms_sync_state (
+            CREATE TABLE IF NOT EXISTS {self.database}.{self.sync_state_table} (
                 id UInt8,
                 sync_seq UInt64,
                 last_change_id UInt64,
@@ -149,30 +152,30 @@ class ClickHouseMartPublisher:
         has_sync_seq = self.client.query(
             """SELECT count() FROM system.columns
                WHERE database = {database:String}
-                 AND table = 'wms_sync_state'
+                 AND table = {table:String}
                  AND name = 'sync_seq'""",
-            parameters={"database": self.database},
+            parameters={"database": self.database, "table": self.sync_state_table},
         ).result_rows[0][0]
         if not has_sync_seq:
             # Upgrade a checkpoint table created by the first snapshot-only
             # iteration. Its old checkpoints were monotonically increasing.
             self.client.command(
-                f"ALTER TABLE {self.database}.wms_sync_state "
+                f"ALTER TABLE {self.database}.{self.sync_state_table} "
                 "ADD COLUMN sync_seq UInt64 DEFAULT last_change_id"
             )
 
     def _get_sync_checkpoint(self) -> int | None:
         row = self.client.query(
-            f"SELECT argMax(last_change_id, sync_seq), count() FROM {self.database}.wms_sync_state WHERE id = 1"
+            f"SELECT argMax(last_change_id, sync_seq), count() FROM {self.database}.{self.sync_state_table} WHERE id = 1"
         ).result_rows[0]
         return int(row[0]) if row[1] else None
 
     def _save_sync_checkpoint(self, change_id: int) -> None:
         sync_seq = self.client.query(
-            f"SELECT coalesce(max(sync_seq), 0) + 1 FROM {self.database}.wms_sync_state WHERE id = 1"
+            f"SELECT coalesce(max(sync_seq), 0) + 1 FROM {self.database}.{self.sync_state_table} WHERE id = 1"
         ).result_rows[0][0]
         self.client.insert(
-            f"{self.database}.wms_sync_state",
+            f"{self.database}.{self.sync_state_table}",
             [(1, int(sync_seq), change_id, datetime.now())],
             column_names=["id", "sync_seq", "last_change_id", "synced_at"],
         )
