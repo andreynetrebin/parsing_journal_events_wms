@@ -7,9 +7,8 @@ step and must not be approximated with rebuild_log timestamps.
 from __future__ import annotations
 
 import os
+import re
 import uuid
-from datetime import date, datetime
-from pathlib import Path
 from typing import Any
 
 import clickhouse_connect
@@ -29,7 +28,7 @@ ERROR_COLUMNS = (
 
 def _ident(value: str) -> str:
     """Validate an identifier supplied through environment variables."""
-    if not value or not value.replace("_", "").isalnum():
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value or ""):
         raise ValueError(f"Invalid ClickHouse identifier: {value!r}")
     return value
 
@@ -145,7 +144,7 @@ class ClickHouseMartPublisher:
 
         self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database} ENGINE = Atomic")
         db_info = self.client.query(
-            "SELECT engine FROM system.databases WHERE name = %(database)s",
+            "SELECT engine FROM system.databases WHERE name = {database:String}",
             parameters={"database": self.database},
         ).result_rows
         if not db_info or db_info[0][0] != "Atomic":
