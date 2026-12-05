@@ -72,8 +72,8 @@ class ClickHouseMartPublisher:
                 method Nullable(String),
                 device Nullable(String),
                 terminal Nullable(String),
-                request_ts Nullable(DateTime64(3)),
-                response_ts Nullable(DateTime64(3)),
+                request_ts Nullable(DateTime64(6)),
+                response_ts Nullable(DateTime64(6)),
                 processing_ms Nullable(Int32),
                 elapsed_ms Nullable(Int32),
                 pair_status Nullable(String),
@@ -92,7 +92,7 @@ class ClickHouseMartPublisher:
         """)
         self.client.command(f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{errors} (
-                event_ts Nullable(DateTime64(3)),
+                event_ts Nullable(DateTime64(6)),
                 method Nullable(String),
                 device Nullable(String),
                 terminal Nullable(String),
