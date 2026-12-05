@@ -1,14 +1,14 @@
-"""ClickHouse publisher for the WMS analytical marts.
+"""Publish DuckDB WMS marts to ClickHouse using snapshots and outbox deltas.
 
-DuckDB remains the source of truth. This module deliberately publishes a
-consistent full snapshot first; incremental change capture is a separate
-step and must not be approximated with rebuild_log timestamps.
+DuckDB remains the source of truth. ClickHouse has an independent sync
+checkpoint; the DuckDB rebuild timestamp is never used as a watermark.
 """
 from __future__ import annotations
 
 import os
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 import clickhouse_connect
@@ -43,7 +43,7 @@ def _json_text(value: Any) -> str | None:
 
 
 class ClickHouseMartPublisher:
-    """Publishes DuckDB marts to ClickHouse using shadow tables and atomic rename."""
+    """Publishes initial snapshots and idempotent partition-level updates."""
 
     def __init__(self) -> None:
         self.database = _ident(os.getenv("TSD_CLICKHOUSE_DATABASE", "wms"))
@@ -151,7 +151,7 @@ class ClickHouseMartPublisher:
     def _save_sync_checkpoint(self, change_id: int) -> None:
         self.client.insert(
             f"{self.database}.wms_sync_state",
-            [(1, change_id, __import__("datetime").datetime.now())],
+            [(1, change_id, datetime.now())],
             column_names=["id", "last_change_id", "synced_at"],
         )
 
