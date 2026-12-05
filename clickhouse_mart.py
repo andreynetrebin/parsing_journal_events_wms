@@ -131,6 +131,238 @@ class ClickHouseMartPublisher:
             total += len(batch)
         return total
 
+    def _ensure_sync_state(self) -> None:
+        self.client.command(f"""
+            CREATE TABLE IF NOT EXISTS {self.database}.wms_sync_state (
+                id UInt8,
+                last_change_id UInt64,
+                synced_at DateTime64(6)
+            )
+            ENGINE = MergeTree
+            ORDER BY (id, last_change_id)
+        """)
+
+    def _get_sync_checkpoint(self) -> int | None:
+        row = self.client.query(
+            f"SELECT max(last_change_id), count() FROM {self.database}.wms_sync_state WHERE id = 1"
+        ).result_rows[0]
+        return int(row[0]) if row[1] else None
+
+    def _save_sync_checkpoint(self, change_id: int) -> None:
+        self.client.insert(
+            f"{self.database}.wms_sync_state",
+            [(1, change_id, __import__("datetime").datetime.now())],
+            column_names=["id", "last_change_id", "synced_at"],
+        )
+
+    @staticmethod
+    def _json_array(value: Any) -> list:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            import json
+            return json.loads(value)
+        return list(value)
+
+    def _changed_outbox(self, raw_connection, checkpoint: int) -> tuple[int, list[int], list[str]]:
+        rows = raw_connection.execute("""
+            SELECT change_id, file_name, old_request_ids, new_request_ids,
+                   old_has_errors, new_has_errors
+            FROM ingest_changes
+            WHERE change_id > ?
+            ORDER BY change_id
+        """, [checkpoint]).fetchall()
+        max_id = checkpoint
+        request_ids: set[int] = set()
+        error_files: set[str] = set()
+        for change_id, file_name, old_ids, new_ids, old_errors, new_errors in rows:
+            max_id = max(max_id, int(change_id))
+            request_ids.update(int(value) for value in self._json_array(old_ids))
+            request_ids.update(int(value) for value in self._json_array(new_ids))
+            if old_errors or new_errors:
+                error_files.add(str(file_name))
+        return max_id, sorted(request_ids), sorted(error_files)
+
+    def _partition_ids_for_pairs(self, mart_connection, request_ids: list[int]) -> set[str]:
+        if not request_ids:
+            return set()
+        placeholders = ", ".join(["?"] * len(request_ids))
+        rows = mart_connection.execute(
+            f"""SELECT DISTINCT strftime(
+                    COALESCE(request_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m'
+                )
+                FROM tsd_pairs_mart
+                WHERE request_id IN ({placeholders})""",
+            request_ids,
+        ).fetchall()
+        return {str(row[0]) for row in rows if row[0]}
+
+    def _replace_pair_partitions(
+        self, mart_connection, request_ids: list[int], partitions: set[str]
+    ) -> None:
+        if not partitions:
+            return
+        ids_sql = ", ".join(str(int(value)) for value in request_ids)
+        for month in sorted(partitions):
+            if not re.fullmatch(r"\d{6}", month):
+                raise ValueError(f"Invalid pair partition: {month!r}")
+            stage = _ident(f"{self.pairs_table}_delta_{uuid.uuid4().hex[:12]}")
+            try:
+                self.client.command(f"CREATE TABLE {self.database}.{stage} AS {self.database}.{self.pairs_table}")
+                if request_ids:
+                    self.client.command(
+                        f"""INSERT INTO {self.database}.{stage}
+                            SELECT * FROM {self.database}.{self.pairs_table}
+                            WHERE toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}
+                              AND ifNull(request_id, 0) NOT IN ({ids_sql})"""
+                    )
+                    placeholders = ", ".join(["?"] * len(request_ids))
+                    cursor = mart_connection.execute(
+                        f"""SELECT {", ".join(PAIR_COLUMNS)}
+                            FROM tsd_pairs_mart
+                            WHERE request_id IN ({placeholders})
+                              AND strftime(COALESCE(request_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m') = ?""",
+                        [*request_ids, month],
+                    )
+                    while True:
+                        batch = cursor.fetchmany(self.batch_size)
+                        if not batch:
+                            break
+                        self.client.insert(
+                            f"{self.database}.{stage}",
+                            [self._normalize_pair(row) for row in batch],
+                            column_names=list(PAIR_COLUMNS),
+                        )
+
+                count = self.client.query(
+                    f"""SELECT count() FROM {self.database}.{stage}
+                        WHERE toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}"""
+                ).result_rows[0][0]
+                if count:
+                    self.client.command(
+                        f"ALTER TABLE {self.database}.{self.pairs_table} "
+                        f"REPLACE PARTITION '{month}' FROM {self.database}.{stage}"
+                    )
+                else:
+                    self.client.command(
+                        f"ALTER TABLE {self.database}.{self.pairs_table} DROP PARTITION '{month}'"
+                    )
+            finally:
+                self.client.command(f"DROP TABLE IF EXISTS {self.database}.{stage}")
+
+    def _replace_error_partitions(
+        self, mart_connection, error_files: list[str]
+    ) -> None:
+        if not error_files:
+            return
+        placeholders = ", ".join(["?"] * len(error_files))
+        old_partitions = self.client.query(
+            f"""SELECT DISTINCT toYYYYMM(ifNull(event_ts, toDateTime64('1970-01-01 00:00:00', 6)))
+                FROM {self.database}.{self.errors_table}
+                WHERE source_file IN {{files:Array(String)}}""",
+            parameters={"files": error_files},
+        ).result_rows
+        new_partitions = mart_connection.execute(
+            f"""SELECT DISTINCT strftime(
+                    COALESCE(event_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m'
+                )
+                FROM tsd_errors WHERE source_file IN ({placeholders})""",
+            error_files,
+        ).fetchall()
+        partitions = {str(row[0]) for row in old_partitions}
+        partitions.update(str(row[0]) for row in new_partitions if row[0])
+
+        for month in sorted(partitions):
+            if not re.fullmatch(r"\d{6}", month):
+                raise ValueError(f"Invalid error partition: {month!r}")
+            stage = _ident(f"{self.errors_table}_delta_{uuid.uuid4().hex[:12]}")
+            try:
+                self.client.command(f"CREATE TABLE {self.database}.{stage} AS {self.database}.{self.errors_table}")
+                self.client.command(
+                    f"""INSERT INTO {self.database}.{stage}
+                        SELECT * FROM {self.database}.{self.errors_table}
+                        WHERE toYYYYMM(ifNull(event_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}
+                          AND source_file NOT IN {{files:Array(String)}}""",
+                    parameters={"files": error_files},
+                )
+                cursor = mart_connection.execute(
+                    f"""SELECT {", ".join(ERROR_COLUMNS)}
+                        FROM tsd_errors
+                        WHERE source_file IN ({placeholders})
+                          AND strftime(COALESCE(event_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m') = ?""",
+                    [*error_files, month],
+                )
+                while True:
+                    batch = cursor.fetchmany(self.batch_size)
+                    if not batch:
+                        break
+                    self.client.insert(
+                        f"{self.database}.{stage}",
+                        batch,
+                        column_names=list(ERROR_COLUMNS),
+                    )
+
+                count = self.client.query(
+                    f"""SELECT count() FROM {self.database}.{stage}
+                        WHERE toYYYYMM(ifNull(event_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}"""
+                ).result_rows[0][0]
+                if count:
+                    self.client.command(
+                        f"ALTER TABLE {self.database}.{self.errors_table} "
+                        f"REPLACE PARTITION '{month}' FROM {self.database}.{stage}"
+                    )
+                else:
+                    self.client.command(
+                        f"ALTER TABLE {self.database}.{self.errors_table} DROP PARTITION '{month}'"
+                    )
+            finally:
+                self.client.command(f"DROP TABLE IF EXISTS {self.database}.{stage}")
+
+    def publish(self, mart_connection, raw_connection) -> dict[str, Any]:
+        """Initial full snapshot, then idempotent partition-level incremental sync."""
+        self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database} ENGINE = Atomic")
+        db_info = self.client.query(
+            "SELECT engine FROM system.databases WHERE name = {database:String}",
+            parameters={"database": self.database},
+        ).result_rows
+        if not db_info or db_info[0][0] != "Atomic":
+            raise RuntimeError(f"ClickHouse database {self.database!r} must use Atomic engine")
+
+        self._ensure_sync_state()
+        checkpoint = self._get_sync_checkpoint()
+        if checkpoint is None:
+            counts = self.publish_snapshot(mart_connection)
+            max_change_id = raw_connection.execute(
+                "SELECT COALESCE(MAX(change_id), 0) FROM ingest_changes"
+            ).fetchone()[0]
+            self._save_sync_checkpoint(int(max_change_id))
+            return {"mode": "snapshot", **counts, "last_change_id": int(max_change_id)}
+
+        max_change_id, request_ids, error_files = self._changed_outbox(raw_connection, checkpoint)
+        if max_change_id <= checkpoint:
+            return {"mode": "incremental", "skipped": True, "last_change_id": checkpoint}
+
+        pair_partitions = self._partition_ids_for_pairs(mart_connection, request_ids)
+        if request_ids:
+            old_partitions = self.client.query(
+                f"""SELECT DISTINCT toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)))
+                    FROM {self.database}.{self.pairs_table}
+                    WHERE request_id IN {{ids:Array(Int64)}}""",
+                parameters={"ids": request_ids},
+            ).result_rows
+            pair_partitions.update(str(row[0]) for row in old_partitions)
+
+        self._replace_pair_partitions(mart_connection, request_ids, pair_partitions)
+        self._replace_error_partitions(mart_connection, error_files)
+        self._save_sync_checkpoint(max_change_id)
+        return {
+            "mode": "incremental",
+            "request_ids": len(request_ids),
+            "error_files": len(error_files),
+            "pair_partitions": len(pair_partitions),
+            "last_change_id": max_change_id,
+        }
+
     def publish_snapshot(self, duckdb_connection) -> dict[str, int]:
         """Build shadow tables, fill them, then atomically replace live tables.
 
