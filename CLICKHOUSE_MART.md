@@ -81,15 +81,25 @@ drop the previous snapshot.
 
 ## First publication
 
-Do not enable this on production until connectivity, permissions, and capacity
-have been checked against a test ClickHouse database. With configuration set,
-run the existing rebuild command:
+Do not enable automatic publishing (`TSD_CLICKHOUSE_ENABLED=1`) until connectivity,
+permissions, and capacity have been checked. For the first test, copy `.env.example`
+to `.env`, enter the ClickHouse connection settings, keep
+`TSD_CLICKHOUSE_ENABLED=0`, and run the standalone publisher:
 
 ```bash
-python main.py rebuild-mart
+python scripts/publish_clickhouse_mart.py
 ```
 
-The command publishes both tables after the DuckDB rebuild. The first run
+This command opens both DuckDB files read-only and publishes the already-built
+marts; it does not import XML, run cleanup, or rebuild DuckDB. The first run
+creates a full snapshot. To deliberately replace the ClickHouse tables with a
+fresh snapshot later, use:
+
+```bash
+python scripts/publish_clickhouse_mart.py --force-snapshot
+```
+
+The publisher writes the configured pairs and errors tables. The first run
 creates a full snapshot. Normal incremental rebuilds process only changed
 request IDs and error files by rebuilding their affected monthly ClickHouse
 partitions. A forced or scheduled full DuckDB rebuild triggers a fresh full
