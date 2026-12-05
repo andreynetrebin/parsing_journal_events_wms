@@ -26,7 +26,7 @@ The DuckDB mart keeps its own `mart_sync_state.last_change_id` checkpoint.
 Incremental mart rebuilds process outbox rows in a transaction and advance
 that checkpoint in the same transaction as the mart changes.
 
-ClickHouse has a separate `wms_sync_state` checkpoint. The first publication
+ClickHouse has a separate `jr_events_wms_sync_state` checkpoint (configurable via `.env`). The first publication
 loads a complete shadow snapshot and records the completed DuckDB outbox position.
 Subsequent publications:
 1. Read outbox changes after the ClickHouse checkpoint, bounded by the
@@ -54,7 +54,9 @@ Install dependencies:
 pip install -r requirements.txt
 ```
 
-Configure the following environment variables in the service environment:
+Copy `.env.example` to `.env` and set the connection values there. `main.py` and the publisher load `.env` automatically. Never commit the real `.env` file. The default destination is the existing `log_1c` database; no database is created unless the configured database is absent.
+
+Configure the following variables:
 
 | Variable | Default | Description |
 |---|---|---|
@@ -63,16 +65,17 @@ Configure the following environment variables in the service environment:
 | `TSD_CLICKHOUSE_PORT` | `8123` | ClickHouse HTTP port |
 | `TSD_CLICKHOUSE_USER` | `default` | ClickHouse user |
 | `TSD_CLICKHOUSE_PASSWORD` | empty | ClickHouse password |
-| `TSD_CLICKHOUSE_DATABASE` | `wms` | Database for mart tables |
-| `TSD_CLICKHOUSE_PAIRS_TABLE` | `wms_pairs` | Pairs table name |
-| `TSD_CLICKHOUSE_ERRORS_TABLE` | `wms_errors` | Errors table name |
+| `TSD_CLICKHOUSE_DATABASE` | `log_1c` | Existing ClickHouse database for mart tables |
+| `TSD_CLICKHOUSE_PAIRS_TABLE` | `jr_events_wms_pairs` | Pairs table name |
+| `TSD_CLICKHOUSE_ERRORS_TABLE` | `jr_events_wms_errors` | Errors table name |
+| `TSD_CLICKHOUSE_SYNC_STATE_TABLE` | `jr_events_wms_sync_state` | Publisher checkpoint table name |
+| `TSD_CLICKHOUSE_CLIENT_DATABASE` | `log_1c` | Default database for the HTTP client session |
 | `TSD_CLICKHOUSE_BATCH_SIZE` | `5000` | Rows per insert batch |
 | `TSD_CLICKHOUSE_SECURE` | `0` | Use HTTPS when set to `1` |
 | `TSD_CLICKHOUSE_CONNECT_TIMEOUT` | `10` | Connection timeout, seconds |
 | `TSD_CLICKHOUSE_SEND_RECEIVE_TIMEOUT` | `300` | Query/insert timeout, seconds |
 
-The client connects through the `default` database and creates the configured
-mart database if it does not exist. The ClickHouse user therefore needs
+The client connects through the configured client database. The publisher checks that the target database uses the `Atomic` engine. It creates the configured mart database only if it does not exist. The ClickHouse user therefore needs
 permission to create the database and tables, insert rows, rename tables, and
 drop the previous snapshot.
 
