@@ -129,16 +129,25 @@ def rebuild_mart(db_paths: dict, force_full: bool = False) -> bool:
         from clickhouse_mart import ClickHouseMartPublisher
 
         log.info("📤 Публикация витрин DuckDB в ClickHouse...")
-        with MartDB(mart_path, read_only=True) as mart_db:
+        with JournalDB(raw_path, read_only=True) as raw_db, \
+                MartDB(mart_path, read_only=True) as mart_db:
             publisher = ClickHouseMartPublisher()
             try:
-                counts = publisher.publish_snapshot(mart_db.con)
+                counts = publisher.publish(mart_db.con, raw_db.con)
             finally:
                 publisher.close()
-        log.info(
-            "✅ ClickHouse snapshot опубликован: пар=%s, ошибок=%s",
-            counts["pairs"], counts["errors"],
-        )
+        if counts.get("mode") == "snapshot":
+            log.info(
+                "✅ Начальный snapshot ClickHouse опубликован: пар=%s, ошибок=%s",
+                counts["pairs"], counts["errors"],
+            )
+        elif counts.get("skipped"):
+            log.info("✅ ClickHouse уже синхронизирован до change_id=%s", counts["last_change_id"])
+        else:
+            log.info(
+                "✅ ClickHouse обновлён инкрементально: request_id=%s, error_files=%s, partitions=%s",
+                counts["request_ids"], counts["error_files"], counts["pair_partitions"],
+            )
 
     return rebuilt
 
