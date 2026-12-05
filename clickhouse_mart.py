@@ -164,14 +164,14 @@ class ClickHouseMartPublisher:
             return json.loads(value)
         return list(value)
 
-    def _changed_outbox(self, raw_connection, checkpoint: int) -> tuple[int, list[int], list[str]]:
+    def _changed_outbox(self, raw_connection, checkpoint: int, through_change_id: int) -> tuple[int, list[int], list[str]]:
         rows = raw_connection.execute("""
             SELECT change_id, file_name, old_request_ids, new_request_ids,
                    old_has_errors, new_has_errors
             FROM ingest_changes
-            WHERE change_id > ?
+            WHERE change_id > ? AND change_id <= ?
             ORDER BY change_id
-        """, [checkpoint]).fetchall()
+        """, [checkpoint, through_change_id]).fetchall()
         max_id = checkpoint
         request_ids: set[int] = set()
         error_files: set[str] = set()
@@ -330,19 +330,25 @@ class ClickHouseMartPublisher:
 
         self._ensure_sync_state()
         checkpoint = self._get_sync_checkpoint()
-        if checkpoint is None or force_snapshot:
+        mart_checkpoint = mart_connection.execute(
+            "SELECT last_change_id FROM mart_sync_state WHERE id = 1"
+        ).fetchone()
+        if mart_checkpoint is None:
+            raise RuntimeError("DuckDB mart_sync_state is missing; run a full mart rebuild")
+        mart_checkpoint = int(mart_checkpoint[0])
+
+        if checkpoint is None or force_snapshot or mart_checkpoint < checkpoint:
             counts = self.publish_snapshot(mart_connection)
-            max_change_id = raw_connection.execute(
-                "SELECT COALESCE(MAX(change_id), 0) FROM ingest_changes"
-            ).fetchone()[0]
-            self._save_sync_checkpoint(int(max_change_id))
+            self._save_sync_checkpoint(mart_checkpoint)
             return {
                 "mode": "snapshot", **counts,
-                "last_change_id": int(max_change_id),
-                "reason": "forced full rebuild" if force_snapshot else "initial publication",
+                "last_change_id": mart_checkpoint,
+                "reason": "forced full rebuild" if force_snapshot else "initial or restored mart",
             }
 
-        max_change_id, request_ids, error_files = self._changed_outbox(raw_connection, checkpoint)
+        max_change_id, request_ids, error_files = self._changed_outbox(
+            raw_connection, checkpoint, mart_checkpoint
+        )
         if max_change_id <= checkpoint:
             return {"mode": "incremental", "skipped": True, "last_change_id": checkpoint}
 
