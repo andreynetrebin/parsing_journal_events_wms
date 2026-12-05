@@ -143,7 +143,16 @@ class ClickHouseMartPublisher:
         pairs_old = _ident(f"{self.pairs_table}_old_{suffix}")
         errors_old = _ident(f"{self.errors_table}_old_{suffix}")
 
-        self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database}")
+        self.client.command(f"CREATE DATABASE IF NOT EXISTS {self.database} ENGINE = Atomic")
+        db_info = self.client.query(
+            "SELECT engine FROM system.databases WHERE name = %(database)s",
+            parameters={"database": self.database},
+        ).result_rows
+        if not db_info or db_info[0][0] != "Atomic":
+            raise RuntimeError(
+                f"ClickHouse database {self.database!r} must use Atomic engine "
+                "for atomic snapshot table swaps"
+            )
         self._create_tables(self.pairs_table, self.errors_table)
         self._create_tables(pairs_stage, errors_stage)
 
