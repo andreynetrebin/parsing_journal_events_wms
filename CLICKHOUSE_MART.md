@@ -4,8 +4,11 @@
 
 DuckDB remains the source of truth and continues to ingest XML, build
 `tsd_pairs_mart`, and build `tsd_errors`. ClickHouse receives only these
-analytical marts. The API is intentionally left on DuckDB in this first
-implementation step.
+analytical marts. The API can read the published analytical marts from ClickHouse when
+`TSD_CLICKHOUSE_READ_ENABLED=1`. DuckDB remains the source of truth for
+ingestion and mart construction, and remains the API fallback when the read
+switch is disabled. The raw-file registry endpoint (`/api/files`) always reads
+from RAW DuckDB.
 
 The publisher uses a **full shadow snapshot for initial load and full rebuilds**:
 1. Read both DuckDB marts in bounded batches.
@@ -61,6 +64,7 @@ Configure the following variables:
 | Variable | Default | Description |
 |---|---|---|
 | `TSD_CLICKHOUSE_ENABLED` | `0` | Set to `1` to publish after each mart rebuild |
+| `TSD_CLICKHOUSE_READ_ENABLED` | `0` | Set to `1` to serve analytical API reads from ClickHouse; independent of the publisher switch |
 | `TSD_CLICKHOUSE_HOST` | `localhost` | ClickHouse HTTP host |
 | `TSD_CLICKHOUSE_PORT` | `8123` | ClickHouse HTTP port |
 | `TSD_CLICKHOUSE_USER` | `default` | ClickHouse user |
@@ -113,16 +117,42 @@ Run the unit tests from the repository root:
 python -m unittest discover -s tests -v
 ```
 
-## Current limitations / next implementation steps
+## API read backend
 
-- API reads still use DuckDB; no production traffic is switched to ClickHouse.
+The API uses ClickHouse for analytical reads when
+`TSD_CLICKHOUSE_READ_ENABLED=1`. This is independent of
+`TSD_CLICKHOUSE_ENABLED`, which controls automatic publication after DuckDB
+mart rebuilds.
+
+The ClickHouse read path covers dashboard summaries and charts, pair/event
+details and server-side tables, error tables and statistics, method/device/action
+lookups, slow-request lists, counts, and CSV/JSONL/JSON exports. Export
+endpoints use ClickHouse row-block streaming so large results are not loaded
+into application memory all at once.
+
+`/api/files` remains on RAW DuckDB because `ingest_files` is ingestion
+metadata, not part of the analytical ClickHouse marts. When ClickHouse reads
+are disabled, analytical endpoints continue to use the DuckDB mart.
+
+The API checks ClickHouse connectivity during startup when the read switch is
+enabled. It does not silently fall back to DuckDB after a ClickHouse query
+failure: this avoids presenting stale or mixed-backend results as if the
+ClickHouse backend were healthy.
+
+For a local test, keep the production setting unchanged and enable the read
+switch only in the test process environment. Set the ClickHouse table-name
+variables to the test tables when using isolated test marts.
+
+## Remaining architectural considerations
+
 - Incremental ClickHouse publication rebuilds whole affected monthly
   partitions, not individual rows. This avoids relying on an unstable
   row-level identity for the request/response pairing.
 - A batch touching several partitions is applied partition by partition, not
-  as one cross-table transaction. The API remains on DuckDB until this behavior
-  is validated and a read-consistency strategy is selected.
-- The API SQL uses DuckDB-specific constructs. Porting must preserve response
-  shapes, filters, date handling, JSON body search, and streaming exports.
-- Retention semantics need an explicit decision: current full DuckDB rebuilds
-  apply the 14-day raw retention, and this snapshot mirrors the resulting mart.
+  as one cross-table transaction. The API may observe a partially applied
+  multi-partition publication if it overlaps a read. Run the publisher outside
+  the normal API traffic window until a stronger publication consistency
+  mechanism is introduced.
+- Retention semantics follow the DuckDB mart: the current full rebuild applies
+  the 14-day raw retention, and ClickHouse mirrors the resulting analytical
+  mart.
