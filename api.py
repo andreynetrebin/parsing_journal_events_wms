@@ -179,6 +179,67 @@ def dashboard_summary(
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
+    if clickhouse_read_enabled():
+        ch_where: list[str] = []
+        ch_params: dict[str, Any] = {}
+
+        if start_date:
+            ch_where.append("request_ts >= {start_date:DateTime64(6)}")
+            ch_params["start_date"] = normalize_date(start_date, is_end=False)
+        if end_date:
+            ch_where.append("request_ts <= {end_date:DateTime64(6)}")
+            ch_params["end_date"] = normalize_date(end_date, is_end=True)
+        if method:
+            ch_where.append("method IN {methods:Array(String)}")
+            ch_params["methods"] = method
+        if device:
+            ch_where.append("device IN {devices:Array(String)}")
+            ch_params["devices"] = device
+        if action:
+            ch_where.append("action IN {actions:Array(String)}")
+            ch_params["actions"] = action
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        if body_search:
+            ch_where.append(
+                "(positionCaseInsensitiveUTF8(ifNull(request_body_json, ''), "
+                "{body_search:String}) > 0 OR "
+                "positionCaseInsensitiveUTF8(ifNull(response_body_json, ''), "
+                "{body_search:String}) > 0)"
+            )
+            ch_params["body_search"] = body_search
+
+        ch_where_sql = (
+            "WHERE " + " AND ".join(ch_where) if ch_where else ""
+        )
+        with ClickHouseReader() as ch:
+            row = ch.one(f"""
+                SELECT
+                    count() AS total_pairs,
+                    countIf(pair_status = 'ok') AS ok_pairs,
+                    countIf(pair_status = 'no_response') AS no_response,
+                    countIf(pair_status = 'no_request') AS no_request,
+                    round(avg(processing_ms), 1) AS avg_ms,
+                    quantileExactInclusive(0.50)(processing_ms) AS p50_ms,
+                    quantileExactInclusive(0.95)(processing_ms) AS p95_ms,
+                    max(processing_ms) AS max_ms
+                FROM {ch.pairs}
+                {ch_where_sql}
+            """, ch_params)
+        return {
+            "total_pairs": row[0], "ok_pairs": row[1],
+            "no_response": row[2], "no_request": row[3],
+            "avg_ms": row[4], "p50_ms": row[5],
+            "p95_ms": row[6], "max_ms": row[7],
+        }
+
     with _open() as db:
         row = db.con.execute(f"""
             SELECT
