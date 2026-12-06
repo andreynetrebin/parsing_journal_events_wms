@@ -1692,46 +1692,46 @@ def export_data(
 
     def generate():
         if format == "csv":
-                yield "\ufeff".encode('utf-8')  # BOM для Excel
-                yield (";".join(columns) + "\n").encode('utf-8')
+            yield "\ufeff".encode("utf-8")  # BOM для Excel
+            yield (";".join(columns) + "\n").encode("utf-8")
 
-                # Потоковая запись небольшими блоками
-                for row in iter_export_rows():
-                    values = []
-                    for v in row:
-                        if v is None:
-                            values.append("")
-                        else:
-                            s = str(v)
-                            if any(c in s for c in [';', '"', '\n', '\r']):
-                                s = '"' + s.replace('"', '""') + '"'
-                            values.append(s)
-                    yield (";".join(values) + "\n").encode('utf-8')
+            for row in iter_export_rows():
+                values = []
+                for value in row:
+                    if value is None:
+                        values.append("")
+                    else:
+                        value_text = str(value)
+                        if any(char in value_text for char in [';', '"', "\n", "\r"]):
+                            value_text = '"' + value_text.replace('"', '""') + '"'
+                        values.append(value_text)
+                yield (";".join(values) + "\n").encode("utf-8")
 
-            elif format == "jsonl":
-                # JSONL тоже потоковый и безопасный
-                for row in iter_export_rows():
-                    record = dict(zip(columns, row))
-                    for key, value in record.items():
-                        if hasattr(value, 'isoformat'):
-                            record[key] = value.isoformat()
-                    yield (json_lib.dumps(record, ensure_ascii=False, default=str) + "\n").encode('utf-8')
+        elif format == "jsonl":
+            for row in iter_export_rows():
+                record = dict(zip(columns, row))
+                for key, value in record.items():
+                    if hasattr(value, "isoformat"):
+                        record[key] = value.isoformat()
+                yield (
+                    json_lib.dumps(record, ensure_ascii=False, default=str) + "\n"
+                ).encode("utf-8")
 
-            else:  # JSON Array: сериализуем по одной записи, не накапливая список.
-                yield b"["
-                first = True
-                for row in iter_export_rows():
-                    record = dict(zip(columns, row))
-                    for key, value in record.items():
-                        if hasattr(value, 'isoformat'):
-                            record[key] = value.isoformat()
-                    if not first:
-                        yield b","
-                    yield json_lib.dumps(
-                        record, ensure_ascii=False, default=str
-                    ).encode("utf-8")
-                    first = False
-                yield b"]"
+        else:  # JSON Array: serialize one row at a time without buffering the result.
+            yield b"["
+            first = True
+            for row in iter_export_rows():
+                record = dict(zip(columns, row))
+                for key, value in record.items():
+                    if hasattr(value, "isoformat"):
+                        record[key] = value.isoformat()
+                if not first:
+                    yield b","
+                yield json_lib.dumps(
+                    record, ensure_ascii=False, default=str
+                ).encode("utf-8")
+                first = False
+            yield b"]"
 
     return StreamingResponse(
         generate(),
