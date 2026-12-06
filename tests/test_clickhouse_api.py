@@ -37,7 +37,10 @@ class FakeClickHouseReader:
 
 
 async def response_bytes(response):
-    return b"".join([chunk async for chunk in response.body_iterator])
+    chunks = []
+    async for chunk in response.body_iterator:
+        chunks.append(chunk.encode("utf-8") if isinstance(chunk, str) else chunk)
+    return b"".join(chunks)
 
 
 class ClickHouseExportTests(unittest.TestCase):
