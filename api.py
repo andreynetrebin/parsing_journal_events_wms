@@ -12,6 +12,7 @@ import os
 import json as json_lib
 from datetime import datetime
 from db import MartDB, get_db_paths
+from clickhouse_reader import ClickHouseReader, clickhouse_read_enabled
 
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BASE_DIR / "data" / "wms.duckdb"
@@ -56,8 +57,16 @@ def _build_action_filter(action: list[str] | None, where: list, params: list) ->
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not _DB_PATH.exists():
-        raise RuntimeError(f"БД не найдена: {_DB_PATH}. Сначала запустите `python main.py ingest`.")
+    db_paths = get_db_paths()
+    if not clickhouse_read_enabled() and not db_paths["mart"].exists():
+        raise RuntimeError(
+            f"БД витрины не найдена: {db_paths['mart']}. "
+            "Сначала запустите `python main.py ingest`."
+        )
+    if clickhouse_read_enabled():
+        # Fail fast when the explicitly selected API backend is unavailable.
+        with ClickHouseReader() as ch:
+            ch.one("SELECT 1")
     yield
 
 
@@ -72,26 +81,50 @@ app.add_middleware(
 
 @app.get("/api/health")
 def health():
+    if clickhouse_read_enabled():
+        with ClickHouseReader() as ch:
+            row = ch.one(f"""
+                SELECT
+                    count() AS events_total,
+                    max(request_ts) AS max_event_ts,
+                    max(response_ts) AS last_import_at
+                FROM {ch.pairs}
+            """)
+            total, max_event_ts, last_import_at = row
+            return {
+                "status": "ok",
+                "backend": "clickhouse",
+                "db": ch.pairs,
+                "events_total": total,
+                "max_event_ts": str(max_event_ts) if max_event_ts else None,
+                "last_import_at": str(last_import_at) if last_import_at else None,
+            }
+
     with _open() as db:
-        # 1. Общее количество обработанных пар в витрине
-        total = db.con.execute("SELECT count(*) FROM tsd_pairs_mart").fetchone()[0]
-
-        # 2. Максимальная дата события (берем максимум из request_ts)
-        max_event_row = db.con.execute("SELECT max(request_ts) FROM tsd_pairs_mart").fetchone()
+        total = db.con.execute(
+            "SELECT count(*) FROM tsd_pairs_mart"
+        ).fetchone()[0]
+        max_event_row = db.con.execute(
+            "SELECT max(request_ts) FROM tsd_pairs_mart"
+        ).fetchone()
         max_event_ts = max_event_row[0] if max_event_row and max_event_row[0] else None
-
-        # 3. Время последней активности (max response_ts) как прокси для last_import_at.
-        last_activity_row = db.con.execute("SELECT max(response_ts) FROM tsd_pairs_mart").fetchone()
-        last_import_at = last_activity_row[0] if last_activity_row and last_activity_row[0] else None
+        last_activity_row = db.con.execute(
+            "SELECT max(response_ts) FROM tsd_pairs_mart"
+        ).fetchone()
+        last_import_at = (
+            last_activity_row[0]
+            if last_activity_row and last_activity_row[0]
+            else None
+        )
 
     return {
         "status": "ok",
-        "db": str(_DB_PATH),
+        "backend": "duckdb",
+        "db": str(get_db_paths()["mart"]),
         "events_total": total,
         "max_event_ts": str(max_event_ts) if max_event_ts else None,
         "last_import_at": str(last_import_at) if last_import_at else None,
     }
-
 
 # ===== Сводная статистика для дашборда =====
 @app.get("/api/dashboard/summary")
