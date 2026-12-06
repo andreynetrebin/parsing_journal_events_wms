@@ -1477,19 +1477,59 @@ def export_csv(
         where.append("processing_ms >= ?"); params.append(min_ms)
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    sql = f"SELECT * FROM tsd_pairs_mart {where_sql} ORDER BY COALESCE(response_ts, request_ts) DESC"
+    columns = (
+        "request_id", "method", "device", "terminal", "request_ts",
+        "response_ts", "processing_ms", "elapsed_ms", "pair_status",
+        "user_name", "session_id", "connection_id", "request_file",
+        "response_file", "request_body_json", "response_body_json", "action",
+    )
+    use_clickhouse = clickhouse_read_enabled()
+    ch_params: dict[str, Any] = {}
+    if use_clickhouse:
+        ch_where, ch_params = _ch_common_filters(method, device, action)
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        sql = f"""
+            SELECT {", ".join(columns)}
+            FROM __CH_TABLE__
+            {_ch_where_sql(ch_where)}
+            ORDER BY ifNull(response_ts, request_ts) DESC
+        """
+    else:
+        sql = f"""
+            SELECT {", ".join(columns)}
+            FROM tsd_pairs_mart
+            {where_sql}
+            ORDER BY COALESCE(response_ts, request_ts) DESC
+        """
 
     def generate():
-        with _open() as db:
-            cur = db.con.execute(sql, params)
-            cols = [d[0] for d in cur.description]
-            yield ";".join(cols) + "\n"
-            while True:
-                rows = cur.fetchmany(5000)
-                if not rows:
-                    break
-                for row in rows:
-                    yield ";".join("" if v is None else str(v).replace(";", ",") for v in row) + "\n"
+        yield ";".join(columns) + "\n"
+        if use_clickhouse:
+            with ClickHouseReader() as ch:
+                query_sql = sql.replace("__CH_TABLE__", ch.pairs)
+                for block in ch.iter_row_blocks(query_sql, ch_params):
+                    for row in block:
+                        yield ";".join(
+                            "" if value is None else str(value).replace(";", ",")
+                            for value in row
+                        ) + "\n"
+        else:
+            with _open() as db:
+                cur = db.con.execute(sql, params)
+                while True:
+                    rows = cur.fetchmany(5000)
+                    if not rows:
+                        break
+                    for row in rows:
+                        yield ";".join(
+                            "" if value is None else str(value).replace(";", ",")
+                            for value in row
+                        ) + "\n"
 
     return StreamingResponse(
         generate(),
@@ -1554,18 +1594,50 @@ def export_data(
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
     # Запрос с телами запроса и ответа + action
-    sql = f"""
-        SELECT
-            request_id, method, device, terminal, action,
-            request_ts, response_ts, processing_ms, elapsed_ms,
-            pair_status, user_name, session_id, connection_id,
-            request_file, response_file,
-            request_body_json, response_body_json
-        FROM tsd_pairs_mart
-        {where_sql}
-        ORDER BY request_ts DESC
-        LIMIT {int(limit)}
-    """
+    columns = (
+        "request_id", "method", "device", "terminal", "action",
+        "request_ts", "response_ts", "processing_ms", "elapsed_ms",
+        "pair_status", "user_name", "session_id", "connection_id",
+        "request_file", "response_file", "request_body_json", "response_body_json",
+    )
+    use_clickhouse = clickhouse_read_enabled()
+    ch_params: dict[str, Any] = {}
+    if use_clickhouse:
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action, start_date, end_date, "request_ts"
+        )
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        if body_search:
+            ch_where.append(
+                "(positionCaseInsensitiveUTF8(ifNull(request_body_json, ''), "
+                "{body_search:String}) > 0 OR "
+                "positionCaseInsensitiveUTF8(ifNull(response_body_json, ''), "
+                "{body_search:String}) > 0)"
+            )
+            ch_params["body_search"] = body_search
+        sql = f"""
+            SELECT {", ".join(columns)}
+            FROM __CH_TABLE__
+            {_ch_where_sql(ch_where)}
+            ORDER BY request_ts DESC
+            LIMIT {int(limit)}
+        """
+    else:
+        sql = f"""
+            SELECT {", ".join(columns)}
+            FROM tsd_pairs_mart
+            {where_sql}
+            ORDER BY request_ts DESC
+            LIMIT {int(limit)}
+        """
 
     # Проверяем ограничение до начала StreamingResponse: после отправки
     # HTTP-заголовков уже нельзя корректно вернуть клиенту статус 400.
@@ -1602,63 +1674,63 @@ def export_data(
         filename = f"tsd_pairs_{filter_str}_{timestamp}.json"
         media_type = "application/json"
 
-    def generate():
-        with _open() as db:
-            cursor = db.con.execute(sql, params)
-            columns = [d[0] for d in cursor.description]
+    def iter_export_rows():
+        if use_clickhouse:
+            with ClickHouseReader() as ch:
+                query_sql = sql.replace("__CH_TABLE__", ch.pairs)
+                for block in ch.iter_row_blocks(query_sql, ch_params):
+                    for row in block:
+                        yield row
+        else:
+            with _open() as db:
+                cursor = db.con.execute(sql, params)
+                while True:
+                    rows = cursor.fetchmany(1000)
+                    if not rows:
+                        break
+                    yield from rows
 
-            if format == "csv":
+    def generate():
+        if format == "csv":
                 yield "\ufeff".encode('utf-8')  # BOM для Excel
                 yield (";".join(columns) + "\n").encode('utf-8')
 
                 # Потоковая запись небольшими блоками
-                while True:
-                    rows = cursor.fetchmany(1000)
-                    if not rows:
-                        break
-                    for row in rows:
-                        values = []
-                        for v in row:
-                            if v is None:
-                                values.append("")
-                            else:
-                                s = str(v)
-                                if any(c in s for c in [';', '"', '\n', '\r']):
-                                    s = '"' + s.replace('"', '""') + '"'
-                                values.append(s)
-                        yield (";".join(values) + "\n").encode('utf-8')
+                for row in iter_export_rows():
+                    values = []
+                    for v in row:
+                        if v is None:
+                            values.append("")
+                        else:
+                            s = str(v)
+                            if any(c in s for c in [';', '"', '\n', '\r']):
+                                s = '"' + s.replace('"', '""') + '"'
+                            values.append(s)
+                    yield (";".join(values) + "\n").encode('utf-8')
 
             elif format == "jsonl":
                 # JSONL тоже потоковый и безопасный
-                while True:
-                    rows = cursor.fetchmany(1000)
-                    if not rows:
-                        break
-                    for row in rows:
-                        record = dict(zip(columns, row))
-                        for key, value in record.items():
-                            if hasattr(value, 'isoformat'):
-                                record[key] = value.isoformat()
-                        yield (json_lib.dumps(record, ensure_ascii=False, default=str) + "\n").encode('utf-8')
+                for row in iter_export_rows():
+                    record = dict(zip(columns, row))
+                    for key, value in record.items():
+                        if hasattr(value, 'isoformat'):
+                            record[key] = value.isoformat()
+                    yield (json_lib.dumps(record, ensure_ascii=False, default=str) + "\n").encode('utf-8')
 
             else:  # JSON Array: сериализуем по одной записи, не накапливая список.
                 yield b"["
                 first = True
-                while True:
-                    rows = cursor.fetchmany(500)
-                    if not rows:
-                        break
-                    for row in rows:
-                        record = dict(zip(columns, row))
-                        for key, value in record.items():
-                            if hasattr(value, 'isoformat'):
-                                record[key] = value.isoformat()
-                        if not first:
-                            yield b","
-                        yield json_lib.dumps(
-                            record, ensure_ascii=False, default=str
-                        ).encode("utf-8")
-                        first = False
+                for row in iter_export_rows():
+                    record = dict(zip(columns, row))
+                    for key, value in record.items():
+                        if hasattr(value, 'isoformat'):
+                            record[key] = value.isoformat()
+                    if not first:
+                        yield b","
+                    yield json_lib.dumps(
+                        record, ensure_ascii=False, default=str
+                    ).encode("utf-8")
+                    first = False
                 yield b"]"
 
     return StreamingResponse(
