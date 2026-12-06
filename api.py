@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 import os
 import json as json_lib
 from datetime import datetime
-from db import MartDB, get_db_paths
+from db import JournalDB, MartDB, get_db_paths
 from clickhouse_reader import ClickHouseReader, clickhouse_read_enabled
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -814,6 +814,37 @@ def pairs(
     """
     params.extend([limit, offset])
 
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(method, device, action)
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if user_name:
+            ch_where.append("user_name = {user_name:String}")
+            ch_params["user_name"] = user_name
+        if session_id:
+            ch_where.append("session_id = {session_id:String}")
+            ch_params["session_id"] = session_id
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        if max_ms is not None:
+            ch_where.append("processing_ms <= {max_ms:Int32}")
+            ch_params["max_ms"] = max_ms
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT request_id, method, device, terminal, action,
+                       request_ts, response_ts, processing_ms, elapsed_ms,
+                       pair_status, user_name, session_id, connection_id
+                FROM {ch.pairs}
+                {_ch_where_sql(ch_where)}
+                ORDER BY ifNull(response_ts, request_ts) DESC
+                LIMIT {int(limit)} OFFSET {int(offset)}
+            """, ch_params)
+
     with _open() as db:
         return _rows(db.con.execute(sql, params))
 
@@ -1240,7 +1271,9 @@ def errors_by_device_stats(
 
 @app.get("/api/files")
 def files():
-    with _open() as db:
+    # ingest_files belongs to RAW DuckDB, not the analytical mart.
+    db_paths = get_db_paths()
+    with JournalDB(db_paths["raw"], read_only=True) as db:
         return _rows(db.con.execute(
             "SELECT file_name, size_bytes, event_count, status, imported_at "
             "FROM ingest_files ORDER BY file_name"
@@ -1249,6 +1282,17 @@ def files():
 
 @app.get("/api/slow")
 def slow(limit: int = Query(100, ge=1, le=1000)):
+    if clickhouse_read_enabled():
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT request_id, method, processing_ms, terminal,
+                       session_id, user_name, response_ts, action
+                FROM {ch.pairs}
+                WHERE processing_ms IS NOT NULL
+                ORDER BY processing_ms DESC
+                LIMIT {int(limit)}
+            """)
+
     with _open() as db:
         return _rows(db.con.execute(f"""
             SELECT request_id, method, processing_ms, terminal,
