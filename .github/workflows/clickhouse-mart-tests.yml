@@ -1,9 +1,10 @@
-name: ClickHouse mart tests
+name: ClickHouse mart and API tests
 
 on:
   push:
     branches:
       - feature/clickhouse-mart
+      - feature/clickhouse-api-read
   pull_request:
     branches:
       - main
@@ -18,7 +19,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install test dependency
-        run: python -m pip install --upgrade pip duckdb
+      - name: Install project dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
