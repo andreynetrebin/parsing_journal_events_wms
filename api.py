@@ -55,6 +55,39 @@ def _build_action_filter(action: list[str] | None, where: list, params: list) ->
         params.extend(action)
 
 
+def _ch_common_filters(
+    method: list[str] | None = None,
+    device: list[str] | None = None,
+    action: list[str] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    date_expr: str = "COALESCE(response_ts, request_ts)",
+) -> tuple[list[str], dict[str, Any]]:
+    """Build parameterized ClickHouse filters shared by analytical endpoints."""
+    where: list[str] = []
+    params: dict[str, Any] = {}
+    if start_date:
+        where.append(f"{date_expr} >= {{start_date:DateTime64(6)}}")
+        params["start_date"] = normalize_date(start_date, is_end=False)
+    if end_date:
+        where.append(f"{date_expr} <= {{end_date:DateTime64(6)}}")
+        params["end_date"] = normalize_date(end_date, is_end=True)
+    if method:
+        where.append("method IN {methods:Array(String)}")
+        params["methods"] = method
+    if device:
+        where.append("device IN {devices:Array(String)}")
+        params["devices"] = device
+    if action:
+        where.append("action IN {actions:Array(String)}")
+        params["actions"] = action
+    return where, params
+
+
+def _ch_where_sql(where: list[str]) -> str:
+    return "WHERE " + " AND ".join(where) if where else ""
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db_paths = get_db_paths()
@@ -294,6 +327,26 @@ def slow_methods_by_device(
 
     where_sql = " AND ".join(where)
 
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action, start_date, end_date
+        )
+        ch_where.insert(0, "pair_status = 'ok'")
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT device, method,
+                       countIf(pair_status = 'ok') AS paired,
+                       count(processing_ms) AS timed,
+                       round(avg(processing_ms), 1) AS avg_ms,
+                       max(processing_ms) AS max_ms,
+                       sum(processing_ms) AS total_ms
+                FROM {ch.pairs}
+                {_ch_where_sql(ch_where)}
+                GROUP BY device, method
+                ORDER BY total_ms DESC
+                LIMIT {int(limit)}
+            """, ch_params)
+
     with _open() as db:
         return _rows(db.con.execute(f"""
             SELECT device, method,
@@ -334,6 +387,31 @@ def hourly_stats(
     _build_action_filter(action, where, params)
 
     where_sql = " AND ".join(where)
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(method, device, action)
+        ch_where.insert(
+            0,
+            "hour >= toStartOfHour(now()) - INTERVAL "
+            + str(int(hours)) + " HOUR"
+        )
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT
+                    toStartOfHour(ifNull(request_ts, response_ts)) AS hour,
+                    method,
+                    count() AS messages,
+                    countIf(pair_status = 'ok') AS paired,
+                    count(processing_ms) AS timed,
+                    round(avg(processing_ms), 1) AS avg_ms,
+                    quantileExactInclusive(0.95)(processing_ms) AS p95_ms,
+                    max(processing_ms) AS max_ms
+                FROM {ch.pairs}
+                WHERE ifNull(request_ts, response_ts) IS NOT NULL
+                  AND {" AND ".join(ch_where)}
+                GROUP BY hour, method
+                ORDER BY hour DESC, method
+            """, ch_params)
+
     with _open() as db:
         return _rows(db.con.execute(f"""
             SELECT * FROM v_method_hourly WHERE {where_sql} ORDER BY hour DESC, method
@@ -373,6 +451,37 @@ def minutely_stats(
     _build_action_filter(action, where, params)
 
     where_sql = " AND ".join(where)
+
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action,
+            start_date if start_date and end_date else None,
+            end_date if start_date and end_date else None,
+            "toStartOfMinute(ifNull(request_ts, response_ts))",
+        )
+        if not (start_date and end_date):
+            ch_where.insert(
+                0,
+                "toStartOfMinute(ifNull(request_ts, response_ts)) >= "
+                "toStartOfMinute(now()) - INTERVAL " + str(int(minutes)) + " MINUTE"
+            )
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT
+                    toStartOfMinute(ifNull(request_ts, response_ts)) AS minute_ts,
+                    method, device,
+                    count() AS messages,
+                    countIf(pair_status = 'ok') AS paired,
+                    count(processing_ms) AS timed,
+                    round(avg(processing_ms), 1) AS avg_ms,
+                    quantileExactInclusive(0.95)(processing_ms) AS p95_ms,
+                    max(processing_ms) AS max_ms
+                FROM {ch.pairs}
+                WHERE ifNull(request_ts, response_ts) IS NOT NULL
+                  AND {" AND ".join(ch_where)}
+                GROUP BY minute_ts, method, device
+                ORDER BY minute_ts ASC, method
+            """, ch_params)
 
     with _open() as db:
         return _rows(db.con.execute(f"""
@@ -420,6 +529,28 @@ def slow_requests(
         params.append(normalize_date(end_date, is_end=True))
 
     where_sql = " AND ".join(where)
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action, start_date, end_date
+        )
+        ch_where.extend([
+            "processing_ms >= {threshold_ms:Int32}",
+            "pair_status = 'ok'",
+        ])
+        ch_params["threshold_ms"] = threshold_ms
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT request_id, method, device, terminal, processing_ms,
+                       request_ts, response_ts, user_name, session_id, pair_status, action
+                FROM {ch.pairs}
+                WHERE {" AND ".join(ch_where)}
+                ORDER BY processing_ms DESC
+                LIMIT {int(limit)}
+            """, ch_params)
+
     with _open() as db:
         return _rows(db.con.execute(f"""
             SELECT request_id, method, device, terminal, processing_ms,
@@ -469,6 +600,25 @@ def orphans(
         params.append(normalize_date(end_date, is_end=True))
 
     where_sql = " AND ".join(where)
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action, start_date, end_date
+        )
+        ch_where.insert(0, "pair_status != 'ok'")
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT request_id, method, device, terminal, pair_status,
+                       ifNull(response_ts, request_ts) AS event_ts,
+                       user_name, session_id, request_file, response_file, action
+                FROM {ch.pairs}
+                WHERE {" AND ".join(ch_where)}
+                ORDER BY ifNull(response_ts, request_ts) DESC
+                LIMIT {int(limit)}
+            """, ch_params)
+
     with _open() as db:
         return _rows(db.con.execute(f"""
             SELECT request_id, method, device, terminal, pair_status,
@@ -501,6 +651,56 @@ def event_details(
         params.append(event_ts)
 
     where_sql = " AND ".join(where)
+
+    if clickhouse_read_enabled():
+        ch_where = ["request_id = {request_id:Int64}"]
+        ch_params: dict[str, Any] = {"request_id": request_id}
+        if device:
+            ch_where.append("device = {device:String}")
+            ch_params["device"] = device
+        if event_ts:
+            ch_where.append(
+                "toStartOfSecond(ifNull(request_ts, response_ts)) = "
+                "toDateTime64({event_ts:String}, 6)"
+            )
+            ch_params["event_ts"] = event_ts
+        with ClickHouseReader() as ch:
+            row = ch.one(f"""
+                SELECT
+                    request_id, method, device, terminal, user_name, session_id, connection_id,
+                    request_ts, response_ts, processing_ms,
+                    request_body_json, response_body_json, request_file, response_file,
+                    action
+                FROM {ch.pairs}
+                WHERE {" AND ".join(ch_where)}
+                ORDER BY request_ts DESC
+                LIMIT 1
+            """, ch_params)
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Событие {request_id} не найдено")
+        action_value = row[14] if len(row) > 14 else None
+        req_event = None
+        if row[7]:
+            req_event = {
+                "direction": "request", "event_ts": str(row[7]), "method": row[1],
+                "device": row[2], "terminal": row[3], "user_name": row[4],
+                "session_id": row[5], "connection_id": row[6],
+                "body_json": row[10], "source_file": row[12], "action": action_value
+            }
+        resp_event = None
+        if row[8]:
+            resp_event = {
+                "direction": "response", "event_ts": str(row[8]), "method": row[1],
+                "device": row[2], "terminal": row[3], "user_name": row[4],
+                "session_id": row[5], "connection_id": row[6],
+                "body_json": row[11], "processing_ms": row[9],
+                "source_file": row[13], "action": action_value
+            }
+        return {
+            "request_id": row[0], "action": action_value,
+            "request": req_event, "response": resp_event,
+            "events_count": (1 if req_event else 0) + (1 if resp_event else 0)
+        }
 
     with _open() as db:
         row = db.con.execute(f"""
@@ -805,6 +1005,23 @@ def pairs_count(
         where.append("processing_ms >= ?"); params.append(min_ms)
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action
+        )
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        with ClickHouseReader() as ch:
+            row = ch.one(
+                f"SELECT count() FROM {ch.pairs} {_ch_where_sql(ch_where)}",
+                ch_params,
+            )
+        return {"count": row[0]}
+
     with _open() as db:
         row = db.con.execute(f"SELECT count(*) AS cnt FROM tsd_pairs_mart {where_sql}", params).fetchone()
     return {"count": row[0]}
@@ -812,6 +1029,13 @@ def pairs_count(
 
 @app.get("/api/methods")
 def methods():
+    if clickhouse_read_enabled():
+        with ClickHouseReader() as ch:
+            return [r[0] for r in ch.query(
+                f"SELECT DISTINCT method FROM {ch.pairs} "
+                "WHERE method IS NOT NULL ORDER BY method"
+            ).result_rows]
+
     with _open() as db:
         return [r[0] for r in db.con.execute(
             "SELECT DISTINCT method FROM tsd_pairs_mart WHERE method IS NOT NULL ORDER BY method"
@@ -820,6 +1044,13 @@ def methods():
 
 @app.get("/api/devices")
 def devices():
+    if clickhouse_read_enabled():
+        with ClickHouseReader() as ch:
+            return [r[0] for r in ch.query(
+                f"SELECT DISTINCT device FROM {ch.pairs} "
+                "WHERE device IS NOT NULL ORDER BY device"
+            ).result_rows]
+
     with _open() as db:
         return [r[0] for r in db.con.execute(
             "SELECT DISTINCT device FROM tsd_pairs_mart WHERE device IS NOT NULL ORDER BY device"
@@ -832,6 +1063,28 @@ def get_actions(method: list[str] | None = Query(default=None, description="Фи
     - Без параметра method: возвращает объект {method: [action, ...]} (полная карта).
     - С параметром method: возвращает плоский список действий для этих методов.
     """
+    if clickhouse_read_enabled():
+        with ClickHouseReader() as ch:
+            if method:
+                rows = ch.query(f"""
+                    SELECT DISTINCT action
+                    FROM {ch.pairs}
+                    WHERE method IN {{methods:Array(String)}} AND action IS NOT NULL
+                    ORDER BY action
+                """, {"methods": method}).result_rows
+                return [r[0] for r in rows if r[0]]
+            rows = ch.query(f"""
+                SELECT method, action
+                FROM {ch.pairs}
+                WHERE action IS NOT NULL
+                GROUP BY method, action
+                ORDER BY method, action
+            """).result_rows
+        mapping: dict[str, list[str]] = {}
+        for m, a in rows:
+            mapping.setdefault(m, []).append(a)
+        return mapping
+
     with _open() as db:
         if method and len(method) > 0:
             placeholders = ", ".join(["?"] * len(method))
@@ -889,6 +1142,29 @@ def method_stats(
     _build_action_filter(action, where, params)
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(
+            method, device, action, start_date, end_date
+        )
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT method,
+                       countIf(pair_status = 'ok') AS paired,
+                       countIf(pair_status = 'no_response') AS no_response,
+                       countIf(pair_status = 'no_request') AS no_request,
+                       count(processing_ms) AS timed,
+                       round(avg(processing_ms), 1) AS avg_ms,
+                       quantileExactInclusive(0.50)(processing_ms) AS p50_ms,
+                       round(quantileExactInclusive(0.95)(processing_ms), 2) AS p95_ms,
+                       round(quantileExactInclusive(0.99)(processing_ms), 2) AS p99_ms,
+                       max(processing_ms) AS max_ms,
+                       sum(processing_ms) AS total_ms
+                FROM {ch.pairs}
+                {_ch_where_sql(ch_where)}
+                GROUP BY method
+                ORDER BY total_ms DESC
+            """, ch_params)
 
     with _open() as db:
         return _rows(db.con.execute(f"""
