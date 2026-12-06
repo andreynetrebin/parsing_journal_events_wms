@@ -922,6 +922,72 @@ def pairs_server(
     order_col = column_map.get(order_column, 'COALESCE(response_ts, request_ts)')
     order_direction = 'ASC' if order_dir == 'asc' else 'DESC'
 
+    if clickhouse_read_enabled():
+        ch_where, ch_params = _ch_common_filters(method, device, action)
+        if request_id is not None:
+            ch_where.append("request_id = {request_id:Int64}")
+            ch_params["request_id"] = request_id
+        if pair_status:
+            ch_where.append("pair_status = {pair_status:String}")
+            ch_params["pair_status"] = pair_status
+        if user_name:
+            ch_where.append("user_name = {user_name:String}")
+            ch_params["user_name"] = user_name
+        if session_id:
+            ch_where.append("session_id = {session_id:String}")
+            ch_params["session_id"] = session_id
+        if min_ms is not None:
+            ch_where.append("processing_ms >= {min_ms:Int32}")
+            ch_params["min_ms"] = min_ms
+        if max_ms is not None:
+            ch_where.append("processing_ms <= {max_ms:Int32}")
+            ch_params["max_ms"] = max_ms
+        if body_search:
+            ch_where.append(
+                "positionCaseInsensitiveUTF8(ifNull(request_body_json, ''), "
+                "{body_search:String}) > 0"
+            )
+            ch_params["body_search"] = body_search
+        if search:
+            ch_where.append("""(
+                positionCaseInsensitiveUTF8(toString(ifNull(request_id, 0)), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(method, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(device, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(terminal, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(user_name, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(action, ''), {search:String}) > 0
+            )""")
+            ch_params["search"] = search
+        ch_where_sql = _ch_where_sql(ch_where)
+        column_map = {
+            0: "request_id", 1: "method", 2: "device",
+            3: "ifNull(response_ts, request_ts)", 4: "response_ts",
+            5: "processing_ms", 6: "user_name", 7: "session_id",
+            8: "pair_status", 9: "action",
+        }
+        order_col = column_map.get(
+            order_column, "ifNull(response_ts, request_ts)"
+        )
+        order_direction = "ASC" if order_dir == "asc" else "DESC"
+        with ClickHouseReader() as ch:
+            total = ch.one(
+                f"SELECT count() FROM {ch.pairs} {ch_where_sql}",
+                ch_params,
+            )[0]
+            rows = ch.rows(f"""
+                SELECT request_id, method, device, terminal, action,
+                       request_ts, response_ts, processing_ms, elapsed_ms,
+                       pair_status, user_name, session_id, connection_id
+                FROM {ch.pairs}
+                {ch_where_sql}
+                ORDER BY {order_col} {order_direction}
+                LIMIT {int(length)} OFFSET {int(start)}
+            """, ch_params)
+        return {
+            "draw": 1, "recordsTotal": total,
+            "recordsFiltered": total, "data": rows
+        }
+
     with _open() as db:
         total = db.con.execute(f"SELECT count(*) FROM tsd_pairs_mart {where_sql}", params).fetchone()[0]
         sql = f"""
@@ -986,6 +1052,53 @@ def errors_server(
     }
     order_col = column_map.get(order_column, 'event_ts')
     order_direction = 'ASC' if order_dir == 'asc' else 'DESC'
+
+    if clickhouse_read_enabled():
+        ch_where, ch_params = [], {}
+        if start_date:
+            ch_where.append("event_ts >= {start_date:DateTime64(6)}")
+            ch_params["start_date"] = start_date
+        if end_date:
+            ch_where.append("event_ts <= {end_date:DateTime64(6)}")
+            ch_params["end_date"] = end_date
+        if method:
+            ch_where.append("method IN {methods:Array(String)}")
+            ch_params["methods"] = method
+        if device:
+            ch_where.append("device IN {devices:Array(String)}")
+            ch_params["devices"] = device
+        if search:
+            ch_where.append("""(
+                positionCaseInsensitiveUTF8(ifNull(method, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(device, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(terminal, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(user_name, ''), {search:String}) > 0
+                OR positionCaseInsensitiveUTF8(ifNull(comment_raw, ''), {search:String}) > 0
+            )""")
+            ch_params["search"] = search
+        ch_where_sql = _ch_where_sql(ch_where)
+        column_map = {
+            0: "event_ts", 1: "method", 2: "device",
+            3: "terminal", 4: "user_name", 5: "comment_raw",
+        }
+        order_col = column_map.get(order_column, "event_ts")
+        order_direction = "ASC" if order_dir == "asc" else "DESC"
+        with ClickHouseReader() as ch:
+            total = ch.one(
+                f"SELECT count() FROM {ch.errors} {ch_where_sql}",
+                ch_params,
+            )[0]
+            rows = ch.rows(f"""
+                SELECT event_ts, method, device, terminal, user_name, comment_raw
+                FROM {ch.errors}
+                {ch_where_sql}
+                ORDER BY {order_col} {order_direction}
+                LIMIT {int(length)} OFFSET {int(start)}
+            """, ch_params)
+        return {
+            "draw": 1, "recordsTotal": total,
+            "recordsFiltered": total, "data": rows
+        }
 
     with _open() as db:
         total = db.con.execute(f"SELECT count(*) FROM tsd_errors WHERE {where_sql}", params).fetchone()[0]
@@ -1245,6 +1358,38 @@ def errors_by_device_stats(
         params.extend(method)
 
     where_sql = " AND ".join(where) if where else "1=1"
+
+    if clickhouse_read_enabled():
+        ch_where, ch_params = [], {}
+        if start_date:
+            ch_where.append("event_ts >= {start_date:DateTime64(6)}")
+            ch_params["start_date"] = start_date
+        if end_date:
+            ch_where.append("event_ts <= {end_date:DateTime64(6)}")
+            ch_params["end_date"] = end_date
+        if device:
+            ch_where.append("device IN {devices:Array(String)}")
+            ch_params["devices"] = device
+        if method:
+            ch_where.append("method IN {methods:Array(String)}")
+            ch_params["methods"] = method
+        with ClickHouseReader() as ch:
+            return ch.rows(f"""
+                SELECT
+                    device,
+                    method,
+                    count() AS error_count,
+                    uniqExact(terminal) AS unique_terminals,
+                    uniqExact(user_name) AS unique_users,
+                    min(event_ts) AS first_error,
+                    max(event_ts) AS last_error,
+                    argMax(substring(ifNull(comment_raw, ''), 1, 200), event_ts)
+                        AS top_error_sample
+                FROM {ch.errors}
+                {_ch_where_sql(ch_where)}
+                GROUP BY device, method
+                ORDER BY error_count DESC
+            """, ch_params)
 
     with _open() as db:
         return _rows(db.con.execute(f"""
