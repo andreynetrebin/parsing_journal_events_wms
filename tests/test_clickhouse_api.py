@@ -104,7 +104,7 @@ class ClickHouseExportTests(unittest.TestCase):
                 self.assertEqual(reader.parameters["end_date"], "2026-12-01 23:59:59")
 
                 if output_format == "csv":
-                    self.assertTrue(payload.startswith(b"\\xef\\xbb\\xbf"))
+                    self.assertTrue(payload.startswith(b"\xef\xbb\xbf"))
                     self.assertIn(b"123;GetData;D1", payload)
                 elif output_format == "jsonl":
                     record = json.loads(payload.decode("utf-8"))
