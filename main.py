@@ -237,7 +237,7 @@ def cmd_ingest(args) -> None:
         log.warning("В %s нет XML-файлов.", logs_dir)
         # Даже если нет файлов, проверяем необходимость пересчета (например, после очистки)
         if args.auto_rebuild:
-            rebuild_mart(db_paths, force=args.force_rebuild)
+            rebuild_mart(db_paths, force_full=args.force_rebuild)
         return
 
     ok = skipped = failed = deleted = 0
@@ -341,7 +341,7 @@ def cmd_cleanup(args) -> None:
     # После очистки обязательно пересчитываем витрину
     if args.auto_rebuild:
         log.info("\n🔄 Пересчет витрины после очистки...")
-        rebuild_mart(db_paths, force=True)
+        rebuild_mart(db_paths, force_full=True)
 
 
 def cmd_export(args) -> None:

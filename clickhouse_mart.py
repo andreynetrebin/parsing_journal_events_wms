@@ -75,17 +75,18 @@ class ClickHouseMartPublisher:
         self.client.command(f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{pairs} (
                 request_id Nullable(Int64),
+                row_id UUID DEFAULT generateUUIDv4(),
                 method Nullable(String),
                 device Nullable(String),
-                terminal Nullable(String),
+                terminal LowCardinality(Nullable(String)),
                 request_ts Nullable(DateTime64(6)),
                 response_ts Nullable(DateTime64(6)),
                 processing_ms Nullable(Int32),
                 elapsed_ms Nullable(Int32),
-                pair_status Nullable(String),
-                user_name Nullable(String),
-                session_id Nullable(String),
-                connection_id Nullable(String),
+                pair_status LowCardinality(Nullable(String)),
+                user_name LowCardinality(Nullable(String)),
+                session_id LowCardinality(Nullable(String)),
+                connection_id LowCardinality(Nullable(String)),
                 request_file Nullable(String),
                 response_file Nullable(String),
                 request_body_json Nullable(String),
@@ -93,16 +94,17 @@ class ClickHouseMartPublisher:
                 action Nullable(String)
             )
             ENGINE = MergeTree
-            PARTITION BY toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)))
+            PARTITION BY toYYYYMMDD(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)))
             ORDER BY (ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)), ifNull(method, ''), ifNull(device, ''), ifNull(action, ''), ifNull(request_id, 0))
+            TTL toDateTime(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) + toIntervalDay(14) SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1
         """)
         self.client.command(f"""
             CREATE TABLE IF NOT EXISTS {self.database}.{errors} (
                 event_ts Nullable(DateTime64(6)),
                 method Nullable(String),
                 device Nullable(String),
-                terminal Nullable(String),
-                user_name Nullable(String),
+                terminal LowCardinality(Nullable(String)),
+                user_name LowCardinality(Nullable(String)),
                 session_id Nullable(String),
                 connection_id Nullable(String),
                 comment_raw Nullable(String),
@@ -214,7 +216,7 @@ class ClickHouseMartPublisher:
         placeholders = ", ".join(["?"] * len(request_ids))
         rows = mart_connection.execute(
             f"""SELECT DISTINCT strftime(
-                    COALESCE(request_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m'
+                    COALESCE(request_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m%d'
                 )
                 FROM tsd_pairs_mart
                 WHERE request_id IN ({placeholders})""",
@@ -227,53 +229,132 @@ class ClickHouseMartPublisher:
     ) -> None:
         if not partitions:
             return
-        ids_sql = ", ".join(str(int(value)) for value in request_ids)
-        for month in sorted(partitions):
-            if not re.fullmatch(r"\d{6}", month):
-                raise ValueError(f"Invalid pair partition: {month!r}")
-            stage = _ident(f"{self.pairs_table}_delta_{uuid.uuid4().hex[:12]}")
-            try:
-                self.client.command(f"CREATE TABLE {self.database}.{stage} AS {self.database}.{self.pairs_table}")
-                if request_ids:
+
+        if not request_ids:
+            raise ValueError("Partitions provided without request IDs")
+
+        ids_stage = _ident(
+            f"{self.pairs_table}_ids_{uuid.uuid4().hex[:12]}"
+        )
+
+        self.client.command(
+            f"""CREATE TABLE {self.database}.{ids_stage}
+                (request_id Int64)
+                ENGINE = Memory"""
+        )
+
+        try:
+            # Загружаем идентификаторы в ClickHouse небольшими пакетами.
+            for offset in range(0, len(request_ids), 5000):
+                batch = request_ids[offset:offset + 5000]
+                self.client.insert(
+                    f"{self.database}.{ids_stage}",
+                    [(int(value),) for value in batch],
+                    column_names=["request_id"],
+                )
+
+            for month in sorted(partitions):
+                if not re.fullmatch(r"\d{8}", month):
+                    raise ValueError(f"Invalid pair partition: {month!r}")
+
+                stage = _ident(
+                    f"{self.pairs_table}_delta_{uuid.uuid4().hex[:12]}"
+                )
+
+                try:
+                    self.client.command(
+                        f"""CREATE TABLE {self.database}.{stage}
+                            AS {self.database}.{self.pairs_table}"""
+                    )
+
+                    # Сохраняем старые записи, кроме изменяемых request_id.
                     self.client.command(
                         f"""INSERT INTO {self.database}.{stage}
-                            SELECT * FROM {self.database}.{self.pairs_table}
-                            WHERE toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}
-                              AND (request_id IS NULL OR request_id NOT IN ({ids_sql}))"""
+                            SELECT *
+                            FROM {self.database}.{self.pairs_table}
+                            WHERE toYYYYMMDD(
+                                ifNull(
+                                    request_ts,
+                                    toDateTime64('1970-01-01 00:00:00', 6)
+                                )
+                            ) = {int(month)}
+                            AND (
+                                request_id IS NULL
+                                OR request_id NOT IN (
+                                    SELECT request_id
+                                    FROM {self.database}.{ids_stage}
+                                )
+                            )"""
                     )
-                    placeholders = ", ".join(["?"] * len(request_ids))
-                    cursor = mart_connection.execute(
-                        f"""SELECT {", ".join(PAIR_COLUMNS)}
-                            FROM tsd_pairs_mart
-                            WHERE request_id IN ({placeholders})
-                              AND strftime(COALESCE(request_ts, TIMESTAMP '1970-01-01 00:00:00'), '%Y%m') = ?""",
-                        [*request_ids, month],
-                    )
-                    while True:
-                        batch = cursor.fetchmany(self.batch_size)
-                        if not batch:
-                            break
-                        self.client.insert(
-                            f"{self.database}.{stage}",
-                            [self._normalize_pair(row) for row in batch],
-                            column_names=list(PAIR_COLUMNS),
+
+                    # Добавляем актуальные записи из DuckDB пакетами.
+                    for offset in range(0, len(request_ids), 500):
+                        ids_batch = request_ids[offset:offset + 500]
+                        placeholders = ", ".join(
+                            ["?"] * len(ids_batch)
                         )
 
-                count = self.client.query(
-                    f"""SELECT count() FROM {self.database}.{stage}
-                        WHERE toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6))) = {int(month)}"""
-                ).result_rows[0][0]
-                if count:
+                        cursor = mart_connection.execute(
+                            f"""SELECT {", ".join(PAIR_COLUMNS)}
+                                FROM tsd_pairs_mart
+                                WHERE request_id IN ({placeholders})
+                                  AND strftime(
+                                      COALESCE(
+                                          request_ts,
+                                          TIMESTAMP '1970-01-01 00:00:00'
+                                      ),
+                                      '%Y%m%d'
+                                  ) = ?""",
+                            [*ids_batch, month],
+                        )
+
+                        while True:
+                            rows = cursor.fetchmany(self.batch_size)
+                            if not rows:
+                                break
+
+                            self.client.insert(
+                                f"{self.database}.{stage}",
+                                [
+                                    self._normalize_pair(row)
+                                    for row in rows
+                                ],
+                                column_names=list(PAIR_COLUMNS),
+                            )
+
+                    count = self.client.query(
+                        f"""SELECT count()
+                            FROM {self.database}.{stage}
+                            WHERE toYYYYMMDD(
+                                ifNull(
+                                    request_ts,
+                                    toDateTime64('1970-01-01 00:00:00', 6)
+                                )
+                            ) = {int(month)}"""
+                    ).result_rows[0][0]
+
+                    if count:
+                        self.client.command(
+                            f"ALTER TABLE {self.database}.{self.pairs_table} "
+                            f"REPLACE PARTITION '{month}' "
+                            f"FROM {self.database}.{stage}"
+                        )
+                    else:
+                        self.client.command(
+                            f"ALTER TABLE {self.database}.{self.pairs_table} "
+                            f"DROP PARTITION '{month}'"
+                        )
+
+                finally:
                     self.client.command(
-                        f"ALTER TABLE {self.database}.{self.pairs_table} "
-                        f"REPLACE PARTITION '{month}' FROM {self.database}.{stage}"
+                        f"DROP TABLE IF EXISTS {self.database}.{stage}"
                     )
-                else:
-                    self.client.command(
-                        f"ALTER TABLE {self.database}.{self.pairs_table} DROP PARTITION '{month}'"
-                    )
-            finally:
-                self.client.command(f"DROP TABLE IF EXISTS {self.database}.{stage}")
+
+        finally:
+            self.client.command(
+                f"DROP TABLE IF EXISTS {self.database}.{ids_stage}"
+            )
+
 
     def _replace_error_partitions(
         self, mart_connection, error_files: list[str]
@@ -379,13 +460,21 @@ class ClickHouseMartPublisher:
 
         pair_partitions = self._partition_ids_for_pairs(mart_connection, request_ids)
         if request_ids:
-            old_partitions = self.client.query(
-                f"""SELECT DISTINCT toYYYYMM(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)))
-                    FROM {self.database}.{self.pairs_table}
-                    WHERE request_id IN {{ids:Array(Int64)}}""",
-                parameters={"ids": request_ids},
-            ).result_rows
-            pair_partitions.update(str(row[0]) for row in old_partitions)
+            query = f"""SELECT DISTINCT toYYYYMMDD(ifNull(request_ts, toDateTime64('1970-01-01 00:00:00', 6)))
+                        FROM {self.database}.{self.pairs_table}
+                        WHERE request_id IN {{ids:Array(Int64)}}"""
+
+            for offset in range(0, len(request_ids), 200):
+                ids_batch = request_ids[offset:offset + 200]
+
+                old_partitions = self.client.query(
+                    query,
+                    parameters={"ids": ids_batch},
+                ).result_rows
+
+                pair_partitions.update(
+                    str(row[0]) for row in old_partitions
+                )
 
         self._replace_pair_partitions(mart_connection, request_ids, pair_partitions)
         self._replace_error_partitions(mart_connection, error_files)

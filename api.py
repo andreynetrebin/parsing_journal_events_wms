@@ -388,7 +388,7 @@ def hourly_stats(
 
     where_sql = " AND ".join(where)
     if clickhouse_read_enabled():
-        ch_where, ch_params = _ch_common_filters(method, device, action)
+        ch_where, ch_params = _ch_common_filters(method, device, action, start_date, end_date)
         ch_where.insert(
             0,
             "hour >= toStartOfHour(now()) - INTERVAL "
@@ -815,7 +815,7 @@ def pairs(
     params.extend([limit, offset])
 
     if clickhouse_read_enabled():
-        ch_where, ch_params = _ch_common_filters(method, device, action)
+        ch_where, ch_params = _ch_common_filters(method, device, action, start_date, end_date)
         if request_id is not None:
             ch_where.append("request_id = {request_id:Int64}")
             ch_params["request_id"] = request_id
@@ -923,7 +923,7 @@ def pairs_server(
     order_direction = 'ASC' if order_dir == 'asc' else 'DESC'
 
     if clickhouse_read_enabled():
-        ch_where, ch_params = _ch_common_filters(method, device, action)
+        ch_where, ch_params = _ch_common_filters(method, device, action, start_date, end_date)
         if request_id is not None:
             ch_where.append("request_id = {request_id:Int64}")
             ch_params["request_id"] = request_id
