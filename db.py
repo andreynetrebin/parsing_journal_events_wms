@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -81,8 +82,19 @@ RAW_DDL = [
     )
     """,
     """
-    CREATE INDEX IF NOT EXISTS idx_events_ingested_at 
+    CREATE INDEX IF NOT EXISTS idx_events_ingested_at
     ON tsd_events(ingested_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ingest_changes (
+        change_id BIGINT PRIMARY KEY,
+        file_name VARCHAR NOT NULL,
+        old_request_ids JSON,
+        new_request_ids JSON,
+        old_has_errors BOOLEAN DEFAULT FALSE,
+        new_has_errors BOOLEAN DEFAULT FALSE,
+        changed_at TIMESTAMP DEFAULT current_timestamp
+    )
     """,
 ]
 
@@ -137,6 +149,12 @@ MART_DDL = [
     CREATE INDEX IF NOT EXISTS idx_errors_device   ON tsd_errors(device);
     """,
     # Таблица метаданных пересчёта (всегда одна строка с id=1)
+    """
+    CREATE TABLE IF NOT EXISTS mart_sync_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        last_change_id BIGINT NOT NULL DEFAULT 0
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS rebuild_log (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -263,27 +281,84 @@ class JournalDB:
                 for stmt in RAW_DDL:
                     self.con.execute(stmt)
 
+            # Lightweight schema migration for existing raw databases.
+            # RAW_DDL[-1] is the ingest_changes outbox table.
+            self.con.execute(RAW_DDL[-1])
+
 
 
     def cleanup_old_events(self, days: int = 14) -> int:
         """
-        Удаляет события и записи импорта старше указанного количества дней.
-        Возвращает количество удаленных событий.
+        Delete old raw events and record their previous/current file footprints
+        in the outbox so incremental mart and ClickHouse syncs can remove them.
         """
-        # Считаем количество до удаления для лога
+        cutoff = self.con.execute(
+            "SELECT CURRENT_TIMESTAMP - (? * INTERVAL '1 day')", [days]
+        ).fetchone()[0]
         count_before = self.con.execute("SELECT count(*) FROM tsd_events").fetchone()[0]
 
-        # Удаляем старые события
-        self.con.execute(f"""
-            DELETE FROM tsd_events
-            WHERE event_ts < CURRENT_TIMESTAMP - INTERVAL '{days} days'
-        """)
+        self.con.execute("BEGIN TRANSACTION")
+        try:
+            affected_files = [
+                row[0] for row in self.con.execute(
+                    "SELECT DISTINCT source_file FROM tsd_events WHERE event_ts < ?",
+                    [cutoff],
+                ).fetchall()
+            ]
+            next_change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
+            ).fetchone()[0]
 
-        # (Опционально) Чистим таблицу метаданных импорта от старых записей
-        self.con.execute(f"""
-            DELETE FROM ingest_files
-            WHERE imported_at < CURRENT_TIMESTAMP - INTERVAL '{days} days'
-        """)
+            for file_name in affected_files:
+                old_request_ids = [
+                    row[0] for row in self.con.execute(
+                        """SELECT DISTINCT request_id FROM tsd_events
+                           WHERE source_file = ? AND event_ts < ?
+                             AND request_id IS NOT NULL""",
+                        [file_name, cutoff],
+                    ).fetchall()
+                ]
+                old_has_errors = self.con.execute(
+                    """SELECT count(*) > 0 FROM tsd_events
+                       WHERE source_file = ? AND event_ts < ? AND direction = 'error'""",
+                    [file_name, cutoff],
+                ).fetchone()[0]
+
+                self.con.execute(
+                    "DELETE FROM tsd_events WHERE source_file = ? AND event_ts < ?",
+                    [file_name, cutoff],
+                )
+
+                new_request_ids = [
+                    row[0] for row in self.con.execute(
+                        """SELECT DISTINCT request_id FROM tsd_events
+                           WHERE source_file = ? AND request_id IS NOT NULL""",
+                        [file_name],
+                    ).fetchall()
+                ]
+                new_has_errors = self.con.execute(
+                    "SELECT count(*) > 0 FROM tsd_events WHERE source_file = ? AND direction = 'error'",
+                    [file_name],
+                ).fetchone()[0]
+
+                self.con.execute(
+                    """INSERT INTO ingest_changes
+                       (change_id, file_name, old_request_ids, new_request_ids,
+                        old_has_errors, new_has_errors)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    [next_change_id, file_name, json.dumps(old_request_ids),
+                     json.dumps(new_request_ids), old_has_errors, new_has_errors],
+                )
+                next_change_id += 1
+
+            self.con.execute(
+                "DELETE FROM ingest_files WHERE imported_at < ?",
+                [cutoff],
+            )
+            self.con.execute("COMMIT")
+        except Exception:
+            self.con.execute("ROLLBACK")
+            raise
 
         count_after = self.con.execute("SELECT count(*) FROM tsd_events").fetchone()[0]
         return count_before - count_after
@@ -335,15 +410,34 @@ class JournalDB:
 
         self.con.execute("BEGIN TRANSACTION")
         try:
+            # Capture the previous file footprint before replacing it. This is
+            # essential when a re-import removes an ID or removes all errors.
+            old_request_ids = [
+                row[0] for row in self.con.execute(
+                    "SELECT DISTINCT request_id FROM tsd_events "
+                    "WHERE source_file = ? AND request_id IS NOT NULL", [name]
+                ).fetchall()
+            ]
+            old_has_errors = self.con.execute(
+                "SELECT count(*) > 0 FROM tsd_events WHERE source_file = ? AND direction = 'error'",
+                [name],
+            ).fetchone()[0]
+
             self.con.execute("DELETE FROM tsd_events WHERE source_file = ?", [name])
             self.con.execute("DELETE FROM ingest_files WHERE file_name = ?", [name])
 
             batch: list[tuple] = []
             batch_bytes = 0
             total = 0
+            new_request_ids: set[int] = set()
+            new_has_errors = False
 
             for record in iter_tsd_events(path):
                 row = tuple(record[c] for c in EVENT_COLUMNS)
+                if record.get("request_id") is not None:
+                    new_request_ids.add(int(record["request_id"]))
+                if record.get("direction") == "error":
+                    new_has_errors = True
                 batch.append(row)
                 batch_bytes += sum(len(str(v)) for v in row if v)
 
@@ -358,6 +452,18 @@ class JournalDB:
                    (file_name, sha256, size_bytes, event_count, status)
                    VALUES (?, ?, ?, ?, 'ok')""",
                 [name, sha256, size, total],
+            )
+
+            change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) + 1 FROM ingest_changes"
+            ).fetchone()[0]
+            self.con.execute(
+                """INSERT INTO ingest_changes
+                   (change_id, file_name, old_request_ids, new_request_ids,
+                    old_has_errors, new_has_errors)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [change_id, name, json.dumps(old_request_ids),
+                 json.dumps(sorted(new_request_ids)), old_has_errors, new_has_errors],
             )
             self.con.execute("COMMIT")
         except Exception:
@@ -476,6 +582,15 @@ class MartDB:
             """)
             errors_count = self.con.execute("SELECT count(*) FROM tsd_errors").fetchone()[0]
 
+            # Full rebuild consumes all currently recorded source-file changes.
+            max_change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) FROM raw_db.ingest_changes"
+            ).fetchone()[0]
+            self.con.execute("""
+                INSERT OR REPLACE INTO mart_sync_state (id, last_change_id)
+                VALUES (1, ?)
+            """, [max_change_id])
+
             # 3. Логируем пересчёт
             self.con.execute("""
                 INSERT OR REPLACE INTO rebuild_log 
@@ -504,120 +619,150 @@ class MartDB:
 
     def incremental_rebuild_from_raw(self, raw_db_path: str | Path, duration_sec: float = 0) -> dict:
         """
-        Инкрементальный пересчёт с КОРРЕКТНОЙ попарной привязкой.
+        Rebuild only request IDs and error source files recorded in the raw
+        database outbox. The outbox checkpoint advances in the same DuckDB
+        transaction as mart changes, so a failed rebuild is safely retryable.
         """
         raw_path = str(Path(raw_db_path).resolve())
-
-        last_rebuild_ts, _ = self.get_last_rebuild_info()
-        if not last_rebuild_ts:
-            raise RuntimeError("Нет записи о последнем пересчёте в rebuild_log. Выполните полный пересчёт.")
-
         self.con.execute(f"ATTACH '{raw_path}' AS raw_db (READ_ONLY)")
         try:
-            # 1. Находим request_id из новых файлов
-            self.con.execute("DROP TABLE IF EXISTS new_request_ids")
             self.con.execute("""
-                CREATE TEMP TABLE new_request_ids AS
-                SELECT DISTINCT request_id 
-                FROM raw_db.tsd_events 
-                WHERE source_file IN (
-                    SELECT file_name FROM raw_db.ingest_files 
-                    WHERE imported_at > CAST(? AS TIMESTAMP)
-                )
-                AND request_id IS NOT NULL
-            """, [last_rebuild_ts])
-
-            new_count = self.con.execute("SELECT count(*) FROM new_request_ids").fetchone()[0]
-            if new_count == 0:
-                self.con.execute("DROP TABLE IF EXISTS new_request_ids")
-                return {"pairs": 0, "errors": 0, "mode": "incremental", "skipped": True, "new_pairs": 0}
-
-            # 2. Удаляем старые пары для этих request_id
-            self.con.execute("""
-                DELETE FROM tsd_pairs_mart 
-                WHERE request_id IN (SELECT request_id FROM new_request_ids)
+                INSERT OR IGNORE INTO mart_sync_state (id, last_change_id)
+                VALUES (1, 0)
             """)
+            last_change_id = self.con.execute(
+                "SELECT last_change_id FROM mart_sync_state WHERE id = 1"
+            ).fetchone()[0]
+            max_change_id = self.con.execute(
+                "SELECT COALESCE(MAX(change_id), 0) FROM raw_db.ingest_changes"
+            ).fetchone()[0]
 
-            # 3. Вставляем новые пары с корректной привязкой через ROW_NUMBER()
-            self.con.execute("""
-                INSERT INTO tsd_pairs_mart
-                WITH numbered AS (
-                    SELECT 
-                        request_id, method, device, terminal, user_name, session_id, connection_id,
-                        direction, event_ts, processing_ms, body_json, source_file, action,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY request_id, device, direction 
-                            ORDER BY event_ts
-                        ) AS rn
+            if max_change_id <= last_change_id:
+                return {
+                    "pairs": self.con.execute("SELECT count(*) FROM tsd_pairs_mart").fetchone()[0],
+                    "errors": self.con.execute("SELECT count(*) FROM tsd_errors").fetchone()[0],
+                    "mode": "incremental", "skipped": True, "new_pairs": 0,
+                    "last_change_id": last_change_id,
+                }
+
+            self.con.execute("BEGIN TRANSACTION")
+            try:
+                self.con.execute("DROP TABLE IF EXISTS changed_request_ids")
+                self.con.execute("""
+                    CREATE TEMP TABLE changed_request_ids AS
+                    SELECT DISTINCT request_id
+                    FROM (
+                        SELECT unnest(json_extract(old_request_ids, '$')::BIGINT[]) AS request_id
+                        FROM raw_db.ingest_changes
+                        WHERE change_id > ? AND change_id <= ?
+                        UNION ALL
+                        SELECT unnest(json_extract(new_request_ids, '$')::BIGINT[]) AS request_id
+                        FROM raw_db.ingest_changes
+                        WHERE change_id > ? AND change_id <= ?
+                    )
+                    WHERE request_id IS NOT NULL
+                """, [last_change_id, max_change_id, last_change_id, max_change_id])
+                changed_count = self.con.execute(
+                    "SELECT count(*) FROM changed_request_ids"
+                ).fetchone()[0]
+
+                self.con.execute("DROP TABLE IF EXISTS changed_error_files")
+                self.con.execute("""
+                    CREATE TEMP TABLE changed_error_files AS
+                    SELECT DISTINCT file_name AS source_file
+                    FROM raw_db.ingest_changes
+                    WHERE change_id > ? AND change_id <= ?
+                      AND (old_has_errors OR new_has_errors)
+                """, [last_change_id, max_change_id])
+
+                if changed_count:
+                    self.con.execute("""
+                        DELETE FROM tsd_pairs_mart
+                        WHERE request_id IN (SELECT request_id FROM changed_request_ids)
+                    """)
+                    self.con.execute("""
+                        INSERT INTO tsd_pairs_mart
+                        WITH numbered AS (
+                            SELECT
+                                request_id, method, device, terminal, user_name,
+                                session_id, connection_id, direction, event_ts,
+                                processing_ms, body_json, source_file, action,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY request_id, device, direction
+                                    ORDER BY event_ts
+                                ) AS rn
+                            FROM raw_db.tsd_events
+                            WHERE request_id IN (SELECT request_id FROM changed_request_ids)
+                        ),
+                        requests AS (
+                            SELECT * FROM numbered WHERE direction = 'request'
+                        ),
+                        responses AS (
+                            SELECT * FROM numbered WHERE direction = 'response'
+                        )
+                        SELECT
+                            r.request_id, r.method, r.device, r.terminal,
+                            r.event_ts AS request_ts,
+                            resp.event_ts AS response_ts,
+                            resp.processing_ms,
+                            DATEDIFF('ms', r.event_ts, resp.event_ts) AS elapsed_ms,
+                            CASE WHEN resp.event_ts IS NOT NULL THEN 'ok'
+                                 ELSE 'no_response' END AS pair_status,
+                            r.user_name, r.session_id, r.connection_id,
+                            r.source_file AS request_file,
+                            resp.source_file AS response_file,
+                            r.body_json AS request_body_json,
+                            resp.body_json AS response_body_json,
+                            r.action
+                        FROM requests r
+                        LEFT JOIN responses resp
+                            ON r.request_id = resp.request_id
+                           AND r.device = resp.device
+                           AND r.rn = resp.rn
+                    """)
+                
+                self.con.execute("""
+                    DELETE FROM tsd_errors
+                    WHERE source_file IN (SELECT source_file FROM changed_error_files)
+                """)
+                self.con.execute("""
+                    INSERT INTO tsd_errors
+                        (event_ts, method, device, terminal, user_name, session_id,
+                         connection_id, comment_raw, source_file)
+                    SELECT
+                        event_ts, method, device, terminal, user_name, session_id,
+                        connection_id, comment_raw, source_file
                     FROM raw_db.tsd_events
-                    WHERE request_id IN (SELECT request_id FROM new_request_ids)
-                ),
-                requests AS (
-                    SELECT * FROM numbered WHERE direction = 'request'
-                ),
-                responses AS (
-                    SELECT * FROM numbered WHERE direction = 'response'
-                )
-                SELECT
-                    r.request_id, r.method, r.device, r.terminal,
-                    r.event_ts AS request_ts,
-                    resp.event_ts AS response_ts,
-                    resp.processing_ms,
-                    DATEDIFF('ms', r.event_ts, resp.event_ts) AS elapsed_ms,
-                    CASE WHEN resp.event_ts IS NOT NULL THEN 'ok'
-                         ELSE 'no_response' END AS pair_status,
-                    r.user_name, r.session_id, r.connection_id,
-                    r.source_file AS request_file,
-                    resp.source_file AS response_file,
-                    r.body_json AS request_body_json,
-                    resp.body_json AS response_body_json,
-                    r.action
-                FROM requests r
-                LEFT JOIN responses resp
-                    ON r.request_id = resp.request_id
-                   AND r.device = resp.device
-                   AND r.rn = resp.rn
-            """)
+                    WHERE direction = 'error'
+                      AND source_file IN (SELECT source_file FROM changed_error_files)
+                """)
 
-            pairs_count = self.con.execute("SELECT count(*) FROM tsd_pairs_mart").fetchone()[0]
+                pairs_count = self.con.execute(
+                    "SELECT count(*) FROM tsd_pairs_mart"
+                ).fetchone()[0]
+                errors_count = self.con.execute(
+                    "SELECT count(*) FROM tsd_errors"
+                ).fetchone()[0]
 
-            # 4. Инкрементальное обновление ошибок
-            self.con.execute("DROP TABLE IF EXISTS new_error_files")
-            self.con.execute("""
-                CREATE TEMP TABLE new_error_files AS
-                SELECT DISTINCT source_file
-                FROM raw_db.tsd_events
-                WHERE direction = 'error'
-                  AND ingested_at > CAST(? AS TIMESTAMP)
-            """, [last_rebuild_ts])
+                self.con.execute("""
+                    UPDATE mart_sync_state
+                    SET last_change_id = ?
+                    WHERE id = 1
+                """, [max_change_id])
+                self.con.execute("""
+                    INSERT OR REPLACE INTO rebuild_log
+                        (id, rebuild_ts, mode, pairs_count, errors_count, duration_sec)
+                    VALUES (1, current_timestamp, 'incremental', ?, ?, ?)
+                """, [pairs_count, errors_count, duration_sec])
+                self.con.execute("COMMIT")
+            except Exception:
+                self.con.execute("ROLLBACK")
+                raise
 
-            self.con.execute("""
-                DELETE FROM tsd_errors 
-                WHERE source_file IN (SELECT source_file FROM new_error_files)
-            """)
-
-            self.con.execute("""
-                INSERT INTO tsd_errors 
-                    (event_ts, method, device, terminal, user_name, session_id, connection_id, comment_raw, source_file)
-                SELECT 
-                    event_ts, method, device, terminal, user_name, session_id, connection_id, comment_raw, source_file
-                FROM raw_db.tsd_events
-                WHERE direction = 'error'
-                  AND source_file IN (SELECT source_file FROM new_error_files)
-            """)
-
-            errors_count = self.con.execute("SELECT count(*) FROM tsd_errors").fetchone()[0]
-
-            # 5. Логируем пересчёт
-            self.con.execute("""
-                INSERT OR REPLACE INTO rebuild_log 
-                (id, rebuild_ts, mode, pairs_count, errors_count, duration_sec)
-                VALUES (1, current_timestamp, 'incremental', ?, ?, ?)
-            """, [pairs_count, errors_count, duration_sec])
-
-            self.con.execute("DROP TABLE IF EXISTS new_request_ids")
-            self.con.execute("DROP TABLE IF EXISTS new_error_files")
-
-            return {"pairs": pairs_count, "errors": errors_count, "mode": "incremental", "new_pairs": new_count}
+            return {
+                "pairs": pairs_count, "errors": errors_count,
+                "mode": "incremental", "new_pairs": changed_count,
+                "last_change_id": max_change_id,
+            }
         finally:
             self.con.execute("DETACH raw_db")

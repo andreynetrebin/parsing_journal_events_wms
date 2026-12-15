@@ -118,10 +118,38 @@ def rebuild_mart(db_paths: dict, force_full: bool = False) -> bool:
 
     if need_full:
         log.info(f"📋 Режим: ПОЛНЫЙ пересчёт ({reason})")
-        return _do_full_rebuild(db_paths)
+        rebuilt = _do_full_rebuild(db_paths)
     else:
         log.info(f"📋 Режим: ИНКРЕМЕНТАЛЬНЫЙ пересчёт ({reason})")
-        return _do_incremental_rebuild(db_paths)
+        rebuilt = _do_incremental_rebuild(db_paths)
+
+    # Publish even when the DuckDB rebuild was skipped: this retries a previous
+    # failed ClickHouse upload without relying on rebuild_log as a watermark.
+    if os.getenv("TSD_CLICKHOUSE_ENABLED", "0").lower() in {"1", "true", "yes"}:
+        from clickhouse_mart import ClickHouseMartPublisher
+
+        log.info("📤 Публикация витрин DuckDB в ClickHouse...")
+        with JournalDB(raw_path, read_only=True) as raw_db, \
+                MartDB(mart_path, read_only=True) as mart_db:
+            publisher = ClickHouseMartPublisher()
+            try:
+                counts = publisher.publish(mart_db.con, raw_db.con, force_snapshot=need_full)
+            finally:
+                publisher.close()
+        if counts.get("mode") == "snapshot":
+            log.info(
+                "✅ Начальный snapshot ClickHouse опубликован: пар=%s, ошибок=%s",
+                counts["pairs"], counts["errors"],
+            )
+        elif counts.get("skipped"):
+            log.info("✅ ClickHouse уже синхронизирован до change_id=%s", counts["last_change_id"])
+        else:
+            log.info(
+                "✅ ClickHouse обновлён инкрементально: request_id=%s, error_files=%s, partitions=%s",
+                counts["request_ids"], counts["error_files"], counts["pair_partitions"],
+            )
+
+    return rebuilt
 
 
 def _do_full_rebuild(db_paths: dict) -> bool:
@@ -171,6 +199,10 @@ def _do_incremental_rebuild(db_paths: dict) -> bool:
     log.info(f"   в  : {db_paths['mart']}")
 
     try:
+        # Ensure the raw outbox exists when upgrading an existing installation.
+        with JournalDB(db_paths["raw"], read_only=False):
+            pass
+
         with MartDB(db_paths["mart"], read_only=False) as mart_db:
             result = mart_db.incremental_rebuild_from_raw(db_paths["raw"], duration_sec=0)
             elapsed = time.time() - start_time
@@ -180,7 +212,7 @@ def _do_incremental_rebuild(db_paths: dict) -> bool:
                 return False
 
             log.info(f"✅ Инкрементальный пересчёт завершен:")
-            log.info(f"   новых пар обработано : {result.get('new_pairs', 0):,}")
+            log.info(f"   изменённых request_id: {result.get('new_pairs', 0):,}")
             log.info(f"   всего пар в витрине  : {result['pairs']:,}")
             log.info(f"   ошибок в витрине     : {result['errors']:,}")
             log.info(f"   время                : {elapsed:.1f} сек")
@@ -205,7 +237,7 @@ def cmd_ingest(args) -> None:
         log.warning("В %s нет XML-файлов.", logs_dir)
         # Даже если нет файлов, проверяем необходимость пересчета (например, после очистки)
         if args.auto_rebuild:
-            rebuild_mart(db_paths, force=args.force_rebuild)
+            rebuild_mart(db_paths, force_full=args.force_rebuild)
         return
 
     ok = skipped = failed = deleted = 0
@@ -309,7 +341,7 @@ def cmd_cleanup(args) -> None:
     # После очистки обязательно пересчитываем витрину
     if args.auto_rebuild:
         log.info("\n🔄 Пересчет витрины после очистки...")
-        rebuild_mart(db_paths, force=True)
+        rebuild_mart(db_paths, force_full=True)
 
 
 def cmd_export(args) -> None:
